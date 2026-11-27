@@ -10,6 +10,7 @@ set(LMMS_TESTS
 	src/core/MathTest.cpp
 	src/core/ProjectVersionTest.cpp
 	src/core/RelativePathsTest.cpp
+	src/core/SongLoadTest.cpp
 	src/core/StemBundleTest.cpp
 	src/core/StemImportTest.cpp
 	src/core/TimelineTest.cpp

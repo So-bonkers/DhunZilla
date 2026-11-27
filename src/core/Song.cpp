@@ -1113,8 +1113,10 @@ void Song::loadProject( const QString & fileName )
 					n += nd.toElement().elementsByTagName("patterntrack").at(0)
 						.toElement().firstChildElement().childNodes().count();
 				}
-				nd=nd.nextSibling();
 			}
+			// step past every child - comments, text and unknown elements
+			// included - so the counting loop always terminates
+			nd=nd.nextSibling();
 		}
 	}
 
