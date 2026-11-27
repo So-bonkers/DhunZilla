@@ -165,6 +165,7 @@ void printHelp()
 		"  compress <in>                         Compress file <in>\n"
 		"  render <project> [options...]         Render given project file\n"
 		"  rendertracks <project> [options...]   Render each track to a different file\n"
+		"  resave <in> <out>                     Load project <in> and save it as <out>\n"
 		"  upgrade <in> [out]                    Upgrade file <in> and save as <out>\n"
 		"                                        Standard out is used if no output file\n"
 		"                                        is specified\n"
@@ -253,7 +254,7 @@ int main( int argc, char * * argv )
 	bool allowRoot = false;
 	bool renderLoop = false;
 	bool renderTracks = false;
-	QString fileToLoad, fileToImport, renderOut, profilerOutputFile, configFile;
+	QString fileToLoad, fileToImport, renderOut, resaveOut, profilerOutputFile, configFile;
 
 	// first of two command-line parsing stages
 	for (int i = 1; i < argc; ++i)
@@ -278,6 +279,10 @@ int main( int argc, char * * argv )
 		{
 			coreOnly = true;
 			renderTracks = true;
+		}
+		else if (arg == "resave")
+		{
+			coreOnly = true;
 		}
 		else if (arg == "--allowroot")
 		{
@@ -422,6 +427,34 @@ int main( int argc, char * * argv )
 			else
 			{
 				return usageError("No project bundle name given");
+			}
+		}
+		else if( arg == "resave" )
+		{
+			++i;
+
+			if( i == argc )
+			{
+				return noInputFileError();
+			}
+
+			fileToLoad = QString::fromLocal8Bit( argv[i] );
+
+			++i;
+
+			if( i == argc )
+			{
+				return usageError( "No output file specified" );
+			}
+
+			resaveOut = QString::fromLocal8Bit( argv[i] );
+
+			// saveProjectFile() would silently append ".mmpz" to any other
+			// name, so reject those before loading anything
+			const QString extension = resaveOut.section( '.', -1 );
+			if( extension != "mmp" && extension != "mmpz" )
+			{
+				return usageError( "Output file must end in .mmp or .mmpz" );
 			}
 		}
 		else if( arg == "--allowroot" )
@@ -704,6 +737,31 @@ int main( int argc, char * * argv )
 #endif
 
 	bool destroyEngine = false;
+
+	// if we are re-saving a project, load it into the song model and save
+	// it again without starting the GUI and without entering the event loop
+	if( !resaveOut.isEmpty() )
+	{
+		Engine::init( true );
+
+		Engine::getSong()->loadProject( fileToLoad );
+
+		const bool saved = Engine::getSong()->saveProjectFile( resaveOut );
+
+		delete app;
+		Engine::destroy();
+		NotePlayHandleManager::free();
+
+		if( !saved )
+		{
+			fprintf( stderr, "Could not save %s\n",
+					resaveOut.toUtf8().constData() );
+			return EXIT_FAILURE;
+		}
+
+		printf( "Saved %s\n", resaveOut.toUtf8().constData() );
+		return EXIT_SUCCESS;
+	}
 
 	// if we have an output file for rendering, just render the song
 	// without starting the GUI
