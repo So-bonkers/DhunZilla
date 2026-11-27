@@ -29,6 +29,7 @@
 #include <memory>
 
 #include <QString>
+#include <QDomDocument>
 #include <QHash>  // IWYU pragma: keep
 
 #include "AudioEngine.h"
@@ -324,6 +325,14 @@ public:
 	void setScale(unsigned int index, std::shared_ptr<Scale> newScale);
 	void setKeymap(unsigned int index, std::shared_ptr<Keymap> newMap);
 
+	// DhunZilla: the project's <aidata> element, kept verbatim through load
+	// and save; never interpreted here. aiData() returns a detached deep
+	// copy, null when the project has none; setAiData() replaces it with a
+	// deep copy (a null element clears it, an element with another tag name
+	// is rejected and changes nothing).
+	QDomElement aiData() const;
+	bool setAiData(const QDomElement& element);
+
 	const std::string& syncKey() const noexcept { return m_vstSyncController.sharedMemoryKey(); }
 
 	Metronome& metronome() { return m_metronome; }
@@ -458,6 +467,10 @@ private:
 
 	std::shared_ptr<Scale> m_scales[MaxScaleCount];
 	std::shared_ptr<Keymap> m_keymaps[MaxKeymapCount];
+
+	// DhunZilla: holds the project's <aidata> element as its document
+	// element; empty document when the project has none.
+	QDomDocument m_aiData;
 
 	AutomatedValueMap m_oldAutomatedValues;
 

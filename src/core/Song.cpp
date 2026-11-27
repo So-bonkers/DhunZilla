@@ -907,6 +907,9 @@ void Song::clearProject()
 	// Clear the m_oldAutomatedValues AutomatedValueMap
 	m_oldAutomatedValues.clear();
 
+	// DhunZilla: forget any kept <aidata>
+	m_aiData = QDomDocument();
+
 	AutomationClip::globalAutomationClip( &m_tempoModel )->clear();
 	AutomationClip::globalAutomationClip( &m_masterVolumeModel )->
 									clear();
@@ -1140,6 +1143,14 @@ void Song::loadProject( const QString & fileName )
 			{
 				restoreKeymapStates(node.toElement());
 			}
+			else if (node.nodeName() == "aidata" && m_aiData.documentElement().isNull())
+			{
+				// DhunZilla: keep the first <aidata> that is a direct child
+				// of <song> verbatim; ignore later ones. The content is
+				// never interpreted here.
+				m_aiData = QDomDocument();
+				m_aiData.appendChild(m_aiData.importNode(node, true));
+			}
 			else if( getGUI() != nullptr )
 			{
 				if( node.nodeName() == getGUI()->getControllerRackView()->nodeName() )
@@ -1253,6 +1264,13 @@ bool Song::saveProjectFile(const QString & filename, bool withResources)
 
 	saveScaleStates(dataFile, dataFile.content());
 	saveKeymapStates(dataFile, dataFile.content());
+
+	// DhunZilla: write the kept <aidata>, if any, back as the last child of
+	// <song>; a copy, so saving does not touch the stored node.
+	if (!m_aiData.documentElement().isNull())
+	{
+		dataFile.content().appendChild(dataFile.importNode(m_aiData.documentElement(), true));
+	}
 
 	m_savingProject = false;
 
@@ -1562,5 +1580,35 @@ void Song::setKeymap(unsigned int index, std::shared_ptr<Keymap> newMap)
 	std::atomic_store(&m_keymaps[index], newMap);
 	emit keymapListChanged(index);
 	Engine::audioEngine()->doneChangeInModel();
+}
+
+
+QDomElement Song::aiData() const
+{
+	// DhunZilla: a detached deep copy inside m_aiData, so the returned
+	// element and its ownerDocument() stay valid until the next setAiData,
+	// load or clearProject. Null element when the project has none.
+	return m_aiData.documentElement().cloneNode(true).toElement();
+}
+
+
+bool Song::setAiData(const QDomElement& element)
+{
+	// DhunZilla: replaces the kept <aidata> with a deep copy; a null
+	// element clears it, any other tag is rejected and changes nothing.
+	// The project's modified flag is untouched.
+	if (element.isNull())
+	{
+		m_aiData = QDomDocument();
+		return true;
+	}
+	if (element.tagName() != "aidata")
+	{
+		return false;
+	}
+	QDomDocument newData;
+	newData.appendChild(newData.importNode(element, true));
+	m_aiData = newData;
+	return true;
 }
 } // namespace lmms
