@@ -70,6 +70,8 @@
 #include "ProjectRenderer.h"
 #include "RenderManager.h"
 #include "Song.h"
+#include "StemBundle.h"
+#include "StemImport.h"
 
 #ifdef LMMS_DEBUG_FPE
 #include <fenv.h> // For feenableexcept
@@ -165,6 +167,7 @@ void printHelp()
 		"  compress <in>                         Compress file <in>\n"
 		"  render <project> [options...]         Render given project file\n"
 		"  rendertracks <project> [options...]   Render each track to a different file\n"
+		"  importstems <json> <out> [--bpm N]    Make project <out> from stem bundle <json>\n"
 		"  resave <in> <out>                     Load project <in> and save it as <out>\n"
 		"  upgrade <in> [out]                    Upgrade file <in> and save as <out>\n"
 		"                                        Standard out is used if no output file\n"
@@ -255,6 +258,10 @@ int main( int argc, char * * argv )
 	bool renderLoop = false;
 	bool renderTracks = false;
 	QString fileToLoad, fileToImport, renderOut, resaveOut, profilerOutputFile, configFile;
+	// importstems: the bundle file, the project to write and the tempo (0 = --bpm
+	// not given, MinTempo is 10, so 0 can never be a tempo)
+	QString importStemsJson, importStemsOut;
+	int importStemsTempo = 0;
 
 	// first of two command-line parsing stages
 	for (int i = 1; i < argc; ++i)
@@ -281,6 +288,10 @@ int main( int argc, char * * argv )
 			renderTracks = true;
 		}
 		else if (arg == "resave")
+		{
+			coreOnly = true;
+		}
+		else if (arg == "importstems")
 		{
 			coreOnly = true;
 		}
@@ -455,6 +466,51 @@ int main( int argc, char * * argv )
 			if( extension != "mmp" && extension != "mmpz" )
 			{
 				return usageError( "Output file must end in .mmp or .mmpz" );
+			}
+		}
+		else if( arg == "importstems" )
+		{
+			++i;
+
+			if( i == argc )
+			{
+				return noInputFileError();
+			}
+
+			importStemsJson = QString::fromLocal8Bit( argv[i] );
+
+			++i;
+
+			if( i == argc )
+			{
+				return usageError( "No output file specified" );
+			}
+
+			importStemsOut = QString::fromLocal8Bit( argv[i] );
+
+			// saveProjectFile() would silently append ".mmpz" to any other
+			// name, so reject those before reading the bundle
+			const QString extension = importStemsOut.section( '.', -1 );
+			if( extension != "mmp" && extension != "mmpz" )
+			{
+				return usageError( "Output file must end in .mmp or .mmpz" );
+			}
+
+			if( argc > i+1 && QString::fromLocal8Bit( argv[i+1] ) == "--bpm" )
+			{
+				const int tempoIndex = i + 2;
+
+				bool ok = false;
+				const int tempo = tempoIndex < argc
+					? QString::fromLocal8Bit( argv[tempoIndex] ).toInt( &ok )
+					: 0;
+				if( !ok || tempo < MinTempo || tempo > MaxTempo )
+				{
+					return usageError( "Invalid BPM (10-999)" );
+				}
+
+				importStemsTempo = tempo;
+				i = tempoIndex;
 			}
 		}
 		else if( arg == "--allowroot" )
@@ -760,6 +816,50 @@ int main( int argc, char * * argv )
 		}
 
 		printf( "Saved %s\n", resaveOut.toUtf8().constData() );
+		return EXIT_SUCCESS;
+	}
+
+	// if we are importing a stem bundle, build a new project out of it without
+	// starting the GUI and without entering the event loop
+	if( !importStemsOut.isEmpty() )
+	{
+		// the bundle is read and validated before the engine is started, so a
+		// bad bundle writes nothing at all
+		QString bundleError;
+		const auto bundle = loadStemBundle( importStemsJson, &bundleError );
+		if( !bundle )
+		{
+			fprintf( stderr, "Could not import %s: %s\n",
+					importStemsJson.toUtf8().constData(),
+					bundleError.toUtf8().constData() );
+			return EXIT_FAILURE;
+		}
+
+		Engine::init( true );
+
+		// sample clips follow tempo changes, so setting the tempo before
+		// adding them keeps their length in ticks right for that tempo
+		if( importStemsTempo >= MinTempo )
+		{
+			Engine::getSong()->tempoModel().setValue( importStemsTempo );
+		}
+
+		const int stemTracks = addStemTracks( *bundle, Engine::getSong() );
+		const bool saved = Engine::getSong()->saveProjectFile( importStemsOut );
+
+		delete app;
+		Engine::destroy();
+		NotePlayHandleManager::free();
+
+		if( !saved )
+		{
+			fprintf( stderr, "Could not save %s\n",
+					importStemsOut.toUtf8().constData() );
+			return EXIT_FAILURE;
+		}
+
+		printf( "Imported %d stems into %s\n", stemTracks,
+				importStemsOut.toUtf8().constData() );
 		return EXIT_SUCCESS;
 	}
 
