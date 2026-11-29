@@ -13,6 +13,7 @@ set(LMMS_TESTS
 	src/core/AudioEngineTeardownTest.cpp
 	src/core/AutomatableModelTest.cpp
 	src/core/ControlCatalogTest.cpp
+	src/core/EstimateKeyTest.cpp
 	src/core/Loudness1770Test.cpp
 	src/core/MathTest.cpp
 	src/core/ProjectSummaryTest.cpp
