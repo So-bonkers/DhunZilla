@@ -11,6 +11,7 @@ set(LMMS_TESTS
 	src/core/AudioEngineTeardownTest.cpp
 	src/core/AutomatableModelTest.cpp
 	src/core/MathTest.cpp
+	src/core/ProjectSummaryTest.cpp
 	src/core/ProjectVersionTest.cpp
 	src/core/RelativePathsTest.cpp
 	src/core/SampleTrackExportTest.cpp
