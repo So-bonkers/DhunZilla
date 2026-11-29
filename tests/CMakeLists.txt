@@ -5,6 +5,7 @@ set(CMAKE_AUTOMOC ON)
 
 set(LMMS_TESTS
 	src/core/AiDataTest.cpp
+	src/core/AiJobRecordsTest.cpp
 	src/core/AiSidecarClientTest.cpp
 	src/core/ArrayVectorTest.cpp
 	src/core/AudioAnalysisTest.cpp

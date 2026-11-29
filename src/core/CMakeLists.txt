@@ -1,6 +1,7 @@
 set(LMMS_SRCS
 	${LMMS_SRCS}
 
+	core/AiJobRecords.cpp
 	core/AiSidecarClient.cpp
 	core/AudioAnalysis.cpp
 	core/AudioBuffer.cpp
