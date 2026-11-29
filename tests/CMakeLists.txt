@@ -10,6 +10,7 @@ set(LMMS_TESTS
 	src/core/AudioBufferTest.cpp
 	src/core/AudioEngineTeardownTest.cpp
 	src/core/AutomatableModelTest.cpp
+	src/core/ControlCatalogTest.cpp
 	src/core/MathTest.cpp
 	src/core/ProjectSummaryTest.cpp
 	src/core/ProjectVersionTest.cpp
