@@ -25,6 +25,7 @@
 #ifndef LMMS_AUDIO_ENGINE_WORKER_THREAD_H
 #define LMMS_AUDIO_ENGINE_WORKER_THREAD_H
 
+#include <QMutex>
 #include <QThread>
 
 #include <atomic>
@@ -117,6 +118,7 @@ private:
 	static QList<AudioEngineWorkerThread *> workerThreads;
 
 	volatile bool m_quit;
+	QMutex m_waitMutex;
 } ;
 
 } // namespace lmms

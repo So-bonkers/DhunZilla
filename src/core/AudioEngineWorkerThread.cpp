@@ -138,6 +138,14 @@ void AudioEngineWorkerThread::quit()
 {
 	m_quit = true;
 	resetJobQueue();
+
+	// wake up this thread's run() loop - it waits on its own m_waitMutex, so
+	// quitting has to synchronise through that mutex. wakeAll() as the wait
+	// condition is shared by all workers, so that every worker can be joined.
+	{
+		QMutexLocker locker( &m_waitMutex );
+		queueReadyWaitCond->wakeAll();
+	}
 }
 
 
@@ -160,14 +168,17 @@ void AudioEngineWorkerThread::run() noexcept LMMS_NONBLOCKING
 {
 	disableDenormals();
 
-	QMutex m;
+	// the mutex is the one quit() wakes us under, so the quit flag is always
+	// checked with it held: a thread quit before it got here never waits
+	m_waitMutex.lock();
 	while( m_quit == false )
 	{
-		m.lock();
-		queueReadyWaitCond->wait( &m );
+		// wait() releases m_waitMutex while sleeping and re-acquires it before
+		// returning
+		queueReadyWaitCond->wait( &m_waitMutex );
 		globalJobQueue.run();
-		m.unlock();
 	}
+	m_waitMutex.unlock();
 }
 
 } // namespace lmms
