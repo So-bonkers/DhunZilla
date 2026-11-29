@@ -1,0 +1,239 @@
+/*
+ * StemSplitJob.cpp - implementation of lmms::ai::StemSplitJob: submit the
+ *                    sidecar's "demucs"/"separate" job, follow it from a
+ *                    timer and put the stems it produced into the open song
+ *
+ * Copyright (c) 2026 DhunZilla contributors
+ *
+ * This file is part of LMMS - https://lmms.io
+ *
+ * This program is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU General
+ * License as published by the Free Software Foundation; either
+ * version 2 of the License, or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public
+ * License along with this program (see COPYING); if not, write to the
+ * Free Software Foundation, Inc., 51 Franklin Street, Fifth Floor,
+ * Boston, MA 02110-1301 USA.
+ *
+ */
+
+#include "StemSplitJob.h"
+
+#include <QJsonObject>
+#include <QJsonValue>
+
+#include "AiSidecarClient.h"
+#include "Engine.h"
+#include "Song.h"
+#include "StemBundle.h"
+#include "StemImport.h"
+
+namespace lmms {
+namespace ai {
+
+namespace {
+
+constexpr int defaultPollIntervalMs = 500;
+constexpr int defaultJobTimeoutMs = 300000;
+
+// The percent of a snapshot's "progress": that number times 100, truncated
+// toward zero, then clamped into 0..100. The bounds are applied before the
+// cast, so an absurd value cannot leave the double's range.
+int percentOf(double progress)
+{
+	if (progress >= 1.0)
+	{
+		return 100;
+	}
+	if (progress <= 0.0)
+	{
+		return 0;
+	}
+	return static_cast<int>(progress * 100.0);
+}
+
+} // namespace
+
+StemSplitJob::StemSplitJob(int port, const QString& audioFile, QObject* parent)
+	: QObject(parent),
+	  m_port(port),
+	  m_audioFile(audioFile),
+	  m_pollIntervalMs(defaultPollIntervalMs),
+	  m_jobTimeoutMs(defaultJobTimeoutMs),
+	  m_started(false),
+	  m_running(false)
+{
+	m_submitTimer.setSingleShot(true);
+	m_pollTimer.setSingleShot(true);
+	connect(&m_submitTimer, &QTimer::timeout, this, &StemSplitJob::submit);
+	connect(&m_pollTimer, &QTimer::timeout, this, &StemSplitJob::poll);
+}
+
+void StemSplitJob::setPollInterval(int milliseconds)
+{
+	m_pollIntervalMs = milliseconds;
+}
+
+int StemSplitJob::pollInterval() const
+{
+	return m_pollIntervalMs;
+}
+
+void StemSplitJob::setJobTimeout(int milliseconds)
+{
+	m_jobTimeoutMs = milliseconds;
+}
+
+int StemSplitJob::jobTimeout() const
+{
+	return m_jobTimeoutMs;
+}
+
+void StemSplitJob::start()
+{
+	// One job per object: a job that is running, or already over however it
+	// ended, is never started again.
+	if (m_started)
+	{
+		return;
+	}
+	m_started = true;
+	m_running = true;
+
+	// The job's own clock runs from here, not from the submit. Nothing has
+	// been sent yet and nothing is blocked for: the submit goes out when the
+	// event loop gets to this timer.
+	m_clock.start();
+	m_submitTimer.start(0);
+}
+
+bool StemSplitJob::running() const
+{
+	return m_running;
+}
+
+void StemSplitJob::submit()
+{
+	// "input" is the path exactly as the constructor got it - a relative path
+	// stays relative, nothing is cleaned or resolved.
+	QJsonObject params;
+	params.insert("input", m_audioFile);
+
+	QString error;
+	if (!submitJob(m_port, "demucs", "separate", params, &m_jobId, &error))
+	{
+		failWith(error);
+		return;
+	}
+	m_pollTimer.start(m_pollIntervalMs);
+}
+
+void StemSplitJob::poll()
+{
+	// The deadline is looked at here and only here - and never again once the
+	// request is out, so a late answer is still handled as usual.
+	if (m_clock.elapsed() >= m_jobTimeoutMs)
+	{
+		failWith(QStringLiteral("sidecar job timed out after %1 ms")
+			.arg(m_jobTimeoutMs));
+		return;
+	}
+
+	// One status request, and its answer is the snapshot itself - asking the
+	// sidecar for the same snapshot a second time would only double the
+	// requests.
+	QJsonObject status;
+	QString error;
+	if (!jobStatus(m_port, m_jobId, &status, &error))
+	{
+		failWith(error);
+		return;
+	}
+
+	// The "state" string decides, not the presence of a result.
+	const QString state = status.value("state").toString();
+	if (state == QLatin1String("done"))
+	{
+		const QJsonValue resultValue = status.value("result");
+		if (!resultValue.isObject())
+		{
+			failWith(QStringLiteral("no result for job %1").arg(m_jobId));
+			return;
+		}
+		const QJsonValue stemsValue = resultValue.toObject().value("stems_json");
+		if (!stemsValue.isString() || stemsValue.toString().isEmpty())
+		{
+			failWith(QStringLiteral("no stems.json for job %1").arg(m_jobId));
+			return;
+		}
+
+		QString loadError;
+		const auto bundle = loadStemBundle(stemsValue.toString(), &loadError);
+		if (!bundle)
+		{
+			failWith(loadError);
+			return;
+		}
+		succeedWith(addStemTracks(*bundle, Engine::getSong()));
+		return;
+	}
+
+	if (state == QLatin1String("failed"))
+	{
+		const QJsonValue errorValue = status.value("error");
+		const QJsonObject errorObject = errorValue.toObject();
+		if (errorValue.isObject() && errorObject.value("message").isString())
+		{
+			failWith(QStringLiteral("job %1 failed: %2")
+				.arg(m_jobId, errorObject.value("message").toString()));
+		}
+		else
+		{
+			failWith(QStringLiteral("job %1 failed").arg(m_jobId));
+		}
+		return;
+	}
+
+	if (state == QLatin1String("cancelled"))
+	{
+		failWith(QStringLiteral("job %1 cancelled").arg(m_jobId));
+		return;
+	}
+
+	// queued, running, cancelling, an unknown state or no state at all: still
+	// going.
+	const QJsonValue progressValue = status.value("progress");
+	if (progressValue.isDouble())
+	{
+		emit progress(percentOf(progressValue.toDouble()));
+	}
+
+	// Re-armed only now that the answer came back, so one request at a time.
+	m_pollTimer.start(m_pollIntervalMs);
+}
+
+void StemSplitJob::succeedWith(int tracks)
+{
+	m_submitTimer.stop();
+	m_pollTimer.stop();
+	m_running = false;
+	emit finished(tracks);
+}
+
+void StemSplitJob::failWith(const QString& error)
+{
+	m_submitTimer.stop();
+	m_pollTimer.stop();
+	m_running = false;
+	emit failed(error);
+}
+
+} // namespace ai
+} // namespace lmms

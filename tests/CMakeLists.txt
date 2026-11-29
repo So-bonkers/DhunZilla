@@ -23,6 +23,7 @@ set(LMMS_TESTS
 	src/core/StemBundleTest.cpp
 	src/core/StemImportTest.cpp
 	src/core/StemResidualTest.cpp
+	src/core/StemSplitJobTest.cpp
 	src/core/TimelineTest.cpp
 	src/tracks/AutomationTrackTest.cpp
 )

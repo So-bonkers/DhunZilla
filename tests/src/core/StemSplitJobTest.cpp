@@ -1,0 +1,1063 @@
+/*
+ * StemSplitJobTest.cpp - unit tests for lmms::ai::StemSplitJob against a fake
+ *                        sidecar on 127.0.0.1
+ *
+ * Copyright (c) 2026 DhunZilla contributors
+ *
+ * This file is part of LMMS - https://lmms.io
+ *
+ * This program is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU General
+ * License as published by the Free Software Foundation; either
+ * version 2 of the License, or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public
+ * License along with this program (see COPYING); if not, write to the
+ * Free Software Foundation, Inc., 51 Franklin Street, Fifth Floor,
+ * Boston, MA 02110-1301 USA.
+ *
+ */
+
+#include <QtTest>
+
+#include <functional>
+
+#include <QCoreApplication>
+#include <QDeadlineTimer>
+#include <QByteArray>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QHostAddress>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QQueue>
+#include <QStringList>
+#include <QTcpServer>
+#include <QTcpSocket>
+#include <QTemporaryDir>
+#include <QTimer>
+
+#include "Engine.h"
+#include "Mixer.h"
+#include "PathUtil.h"
+#include "SampleClip.h"
+#include "SampleTrack.h"
+#include "Song.h"
+#include "StemSplitJob.h"
+#include "TimePos.h"
+#include "Track.h"
+
+namespace {
+
+// A fake AI sidecar: a QTcpServer on 127.0.0.1 on an OS-picked port that
+// answers every request with the next canned response and records what it
+// saw. The sidecar client processes events while it is out, so this fake runs
+// in the test thread.
+//
+// The JSON fixtures are ordinary escaped C++ strings on purpose: raw string
+// literals in this file break moc 5.15 (it stops emitting the meta-object of
+// the QtTest class and the test then fails to link).
+class FakeSidecar : public QObject
+{
+public:
+	struct Response
+	{
+		int status = 200;
+		QByteArray body;
+		bool answer = true; // false: accept the connection, never answer
+		int delayMs = 0; // answer only this late, keeping the request open
+	};
+
+	FakeSidecar()
+	{
+		m_ok = m_server.listen(QHostAddress::LocalHost, 0);
+		connect(&m_server, &QTcpServer::newConnection,
+			this, [this]() { acceptConnection(); });
+	}
+
+	~FakeSidecar() override
+	{
+		// Stop the deferred answers before the connections they write to go
+		// away, and close every connection while the members its lambdas
+		// touch are still alive.
+		qDeleteAll(m_delayed);
+		m_delayed.clear();
+		const QList<QTcpSocket*> sockets = m_server.findChildren<QTcpSocket*>();
+		for (QTcpSocket* socket : sockets)
+		{
+			socket->abort();
+		}
+		qDeleteAll(m_conns);
+		m_conns.clear();
+	}
+
+	bool ok() const { return m_ok; }
+	int port() const { return static_cast<int>(m_server.serverPort()); }
+	int requestCount() const { return m_requestCount; }
+	QByteArray request(int index) const { return m_requests.at(index); }
+	void enqueue(const Response& response) { m_responses.enqueue(response); }
+
+	//! Stops accepting new connections; connections already open stay.
+	void stopListening() { m_server.close(); }
+
+private:
+	struct Conn
+	{
+		QTcpSocket* socket;
+		QByteArray request;
+		int headerEnd;
+		qint64 bodyNeeded;
+	};
+
+	void acceptConnection()
+	{
+		QTcpSocket* socket = m_server.nextPendingConnection();
+		Conn* conn = new Conn{socket, QByteArray(), -1, 0};
+		connect(socket, &QTcpSocket::readyRead,
+			this, [this, conn]() { readRequest(conn); });
+		connect(socket, &QTcpSocket::disconnected,
+			this, [this, conn, socket]()
+			{
+				m_conns.removeOne(conn);
+				delete conn;
+				socket->deleteLater();
+			});
+		m_conns.append(conn);
+	}
+
+	void readRequest(Conn* conn)
+	{
+		conn->request += conn->socket->readAll();
+		if (conn->headerEnd < 0)
+		{
+			conn->headerEnd = conn->request.indexOf("\r\n\r\n");
+			if (conn->headerEnd < 0)
+			{
+				return;
+			}
+			conn->bodyNeeded = contentLength(conn->request.left(conn->headerEnd));
+		}
+		if (conn->request.size() - conn->headerEnd - 4 < conn->bodyNeeded)
+		{
+			return;
+		}
+		answerRequest(conn);
+	}
+
+	void answerRequest(Conn* conn)
+	{
+		++m_requestCount;
+		m_requests.append(conn->request);
+		if (m_responses.isEmpty())
+		{
+			conn->socket->disconnectFromHost();
+			return;
+		}
+		const Response response = m_responses.dequeue();
+		if (!response.answer)
+		{
+			return; // accepted, but this fake never answers
+		}
+		if (response.delayMs > 0)
+		{
+			// The request stays open and unanswered until the timer gets to
+			// it: a client that armed its next request before this answer
+			// would show a second request here.
+			QTimer* timer = new QTimer(this);
+			timer->setSingleShot(true);
+			connect(timer, &QTimer::timeout, this,
+				[this, timer, conn, response]()
+				{
+					m_delayed.removeOne(timer);
+					timer->deleteLater();
+					write(conn, response);
+				});
+			m_delayed.append(timer);
+			timer->start(response.delayMs);
+			return;
+		}
+		write(conn, response);
+	}
+
+	static void write(Conn* conn, const Response& response)
+	{
+		QByteArray out =
+			"HTTP/1.1 " + QByteArray::number(response.status) + " fake\r\n";
+		out += "Content-Type: application/json\r\nConnection: close\r\n";
+		out += "Content-Length: "
+			+ QByteArray::number(response.body.size()) + "\r\n\r\n";
+		out += response.body;
+		conn->socket->write(out);
+		conn->socket->disconnectFromHost();
+	}
+
+	static qint64 contentLength(const QByteArray& headers)
+	{
+		const QList<QByteArray> lines = headers.split('\n');
+		for (const QByteArray& line : lines)
+		{
+			if (line.toLower().startsWith("content-length:"))
+			{
+				return line.mid(line.indexOf(':') + 1).trimmed().toLongLong();
+			}
+		}
+		return 0;
+	}
+
+	QTcpServer m_server;
+	bool m_ok = false;
+	int m_requestCount = 0;
+	QList<QByteArray> m_requests;
+	QQueue<Response> m_responses;
+	QList<Conn*> m_conns;
+	QList<QTimer*> m_delayed;
+};
+
+bool writeFile(const QString& path, const QByteArray& content)
+{
+	QFile file(path);
+	if (!file.open(QIODevice::WriteOnly))
+	{
+		return false;
+	}
+	file.write(content);
+	return true;
+}
+
+//! Writes a tiny 16-bit PCM mono WAV (44100 Hz, `frames` frames) - decodable
+//! by LMMS's sample loader, content does not matter.
+bool writeWav(const QString& path, int frames)
+{
+	QByteArray out;
+	auto append16 = [&out](quint16 v) {
+		out.append(char(v & 0xff));
+		out.append(char((v >> 8) & 0xff));
+	};
+	auto append32 = [&out](quint32 v) {
+		out.append(char(v & 0xff));
+		out.append(char((v >> 8) & 0xff));
+		out.append(char((v >> 16) & 0xff));
+		out.append(char((v >> 24) & 0xff));
+	};
+
+	const quint32 sampleRate = 44100;
+	const quint32 dataSize = quint32(frames) * 2;
+
+	out.append("RIFF", 4);
+	append32(36 + dataSize);
+	out.append("WAVE", 4);
+	out.append("fmt ", 4);
+	append32(16); // fmt chunk size
+	append16(1); // PCM
+	append16(1); // mono
+	append32(sampleRate);
+	append32(sampleRate * 2); // byte rate
+	append16(2); // block align
+	append16(16); // bits per sample
+	out.append("data", 4);
+	append32(dataSize);
+	for (int i = 0; i < frames; ++i)
+	{
+		append16(quint16(1000 + (i * 7) % 1500));
+	}
+
+	return writeFile(path, out);
+}
+
+QByteArray readFile(const QString& path)
+{
+	QFile file(path);
+	if (!file.open(QIODevice::ReadOnly))
+	{
+		return QByteArray();
+	}
+	return file.readAll();
+}
+
+QJsonObject parsedJson(const QByteArray& text)
+{
+	return QJsonDocument::fromJson(text).object();
+}
+
+//! The JSON object a recorded request sent as its body.
+QJsonObject sentBody(const QByteArray& request)
+{
+	const int bodyStart = request.indexOf("\r\n\r\n") + 4;
+	return parsedJson(request.mid(bodyStart));
+}
+
+// The job never blocks: it arms timers, so a test moves time forward by
+// processing events until `condition` holds - never by resting, and never by
+// an unbounded loop.
+bool pumpUntil(const std::function<bool()>& condition, int maxMs)
+{
+	QDeadlineTimer deadline(maxMs);
+	while (!condition())
+	{
+		QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+		if (deadline.hasExpired())
+		{
+			break;
+		}
+	}
+	return condition();
+}
+
+// Processes events for a fixed stretch, for "nothing more happened".
+void pumpEventsFor(int milliseconds)
+{
+	QDeadlineTimer deadline(milliseconds);
+	while (!deadline.hasExpired())
+	{
+		QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+	}
+}
+
+// Burns `milliseconds` of wall clock WITHOUT touching the event queue, so no
+// timer of the job can fire.
+void spinWithoutEventsFor(int milliseconds)
+{
+	QElapsedTimer clock;
+	clock.start();
+	while (!clock.hasExpired(milliseconds))
+	{
+	}
+}
+
+//! A done snapshot whose result names the bundle at `bundlePath`.
+QByteArray doneSnapshot(const QString& bundlePath)
+{
+	return QStringLiteral("{\"job_id\":\"j7\",\"state\":\"done\",\"progress\":1,"
+		"\"result\":{\"stems_json\":\"%1\"}}").arg(bundlePath).toUtf8();
+}
+
+} // namespace
+
+class StemSplitJobTest : public QObject
+{
+	Q_OBJECT
+
+private slots:
+	void initTestCase()
+	{
+		using namespace lmms;
+		Engine::init(true);
+	}
+
+	void cleanupTestCase()
+	{
+		using namespace lmms;
+		Engine::destroy();
+	}
+
+	// start() sends nothing by itself; when the timer gets to it the body is
+	// the separate job with the audio path exactly as given, the poll then
+	// asks for the job id the submit answered, and a second start() does
+	// nothing at all. A submit that fails ends the job with the client's own
+	// message and never sends a status request.
+	void submit_posts_the_separate_job()
+	{
+		using namespace lmms::ai;
+
+		FakeSidecar fake;
+		QVERIFY(fake.ok());
+		fake.enqueue({202, "{\"job_id\":\"j7\"}", true, 0});
+		fake.enqueue({200, "{\"job_id\":\"j7\",\"state\":\"cancelled\","
+			"\"progress\":0.5}", true, 0});
+
+		// A relative path with a "." and a ".." in it: it must reach the
+		// sidecar untouched.
+		const QString audioFile = "./sub dir/../song.wav";
+
+		StemSplitJob job(fake.port(), audioFile);
+		QCOMPARE(job.pollInterval(), 500);
+		QCOMPARE(job.jobTimeout(), 300000);
+		QVERIFY(!job.running());
+		QCOMPARE(fake.requestCount(), 0); // the constructor sent nothing
+		// Short polls, so the "nothing more happened" guards below are real.
+		job.setPollInterval(50);
+
+		QSignalSpy progressSpy(&job, &StemSplitJob::progress);
+		QSignalSpy finishedSpy(&job, &StemSplitJob::finished);
+		QSignalSpy failedSpy(&job, &StemSplitJob::failed);
+
+		job.start();
+		QCOMPARE(fake.requestCount(), 0); // start() itself sends nothing
+		QVERIFY(job.running());
+
+		QVERIFY2(pumpUntil([&fake]() { return fake.requestCount() >= 2; }, 8000),
+			"the submit or the status request never arrived");
+
+		const QByteArray submit = fake.request(0);
+		QVERIFY(submit.startsWith("POST /jobs HTTP/1.1\r\n"));
+		QVERIFY(submit.toLower().contains("content-type: application/json"));
+		const QJsonObject sent = sentBody(submit);
+		const QStringList keys = sent.keys();
+		QCOMPARE(keys.count(), 3);
+		QVERIFY(keys.contains("backend"));
+		QVERIFY(keys.contains("task"));
+		QVERIFY(keys.contains("params"));
+		QCOMPARE(sent.value("backend").toString(), QString("demucs"));
+		QCOMPARE(sent.value("task").toString(), QString("separate"));
+		const QJsonObject params = sent.value("params").toObject();
+		QCOMPARE(static_cast<int>(params.keys().count()), 1);
+		QVERIFY(params.keys() == QStringList({"input"}));
+		QCOMPARE(params.value("input").toString(), audioFile);
+
+		// The status request uses the job id the submit answered.
+		QVERIFY2(fake.request(1).startsWith("GET /jobs/j7 HTTP/1.1\r\n"),
+			fake.request(1).constData());
+
+		// A terminal snapshot: one signal, the job over, nothing more asked.
+		QVERIFY(!job.running());
+		QCOMPARE(finishedSpy.count(), 0);
+		QCOMPARE(failedSpy.count(), 1);
+		QCOMPARE(failedSpy.at(0).at(0).toString(), QString("job j7 cancelled"));
+		QCOMPARE(progressSpy.count(), 0); // a terminal snapshot reports nothing
+
+		job.start(); // already over: no second submit
+		pumpEventsFor(400);
+		QCOMPARE(fake.requestCount(), 2);
+		QCOMPARE(failedSpy.count(), 1);
+		QVERIFY(!job.running());
+
+		// A submit that fails (a port nothing could ever listen on) ends the
+		// job with submitJob's message, unchanged, and asks for nothing.
+		StemSplitJob badJob(0, "song.wav");
+		QSignalSpy badFinishedSpy(&badJob, &StemSplitJob::finished);
+		QSignalSpy badFailedSpy(&badJob, &StemSplitJob::failed);
+		badJob.start();
+		QVERIFY2(pumpUntil([&badJob]() { return !badJob.running(); }, 8000),
+			"the failed submit never ended the job");
+		QCOMPARE(badFinishedSpy.count(), 0);
+		QCOMPARE(badFailedSpy.count(), 1);
+		QCOMPARE(badFailedSpy.at(0).at(0).toString(),
+			QString("invalid sidecar port 0"));
+		QCOMPARE(fake.requestCount(), 2); // nothing at all reached the sidecar
+	}
+
+	// Only a snapshot that is not terminal and carries a JSON number reports
+	// progress: times 100, truncated toward zero, clamped into 0..100. A
+	// null, missing or non-number progress reports nothing, an unknown state
+	// keeps the job going, and a full result with state "running" does not
+	// finish it.
+	void progress_percent_from_the_snapshot()
+	{
+		using namespace lmms::ai;
+
+		FakeSidecar fake;
+		QVERIFY(fake.ok());
+		fake.enqueue({202, "{\"job_id\":\"j7\"}", true, 0});
+		const QList<QByteArray> snapshots = {
+			"{\"job_id\":\"j7\",\"state\":\"queued\",\"progress\":null}",
+			"{\"job_id\":\"j7\",\"state\":\"running\",\"progress\":0}",
+			"{\"job_id\":\"j7\",\"state\":\"running\",\"progress\":\"50%\"}",
+			"{\"job_id\":\"j7\",\"state\":\"running\"}",
+			"{\"job_id\":\"j7\",\"state\":\"running\",\"progress\":0.4,"
+				"\"result\":{\"stems_json\":\"/does/not/exist/stems.json\"}}",
+			"{\"job_id\":\"j7\",\"state\":\"running\",\"progress\":0.999}",
+			"{\"job_id\":\"j7\",\"state\":\"running\",\"progress\":1.5}",
+			"{\"job_id\":\"j7\",\"state\":\"running\",\"progress\":-0.5}",
+			"{\"job_id\":\"j7\",\"state\":\"cancelling\",\"progress\":0.25}",
+			"{\"job_id\":\"j7\",\"progress\":0.75}", // no state at all
+			"{\"job_id\":\"j7\",\"state\":\"working\",\"progress\":0.75}",
+			"{\"job_id\":\"j7\",\"state\":\"cancelled\",\"progress\":1}",
+		};
+		for (const QByteArray& snapshot : snapshots)
+		{
+			fake.enqueue({200, snapshot, true, 0});
+		}
+
+		StemSplitJob job(fake.port(), "song.wav");
+		job.setPollInterval(5);
+		QSignalSpy progressSpy(&job, &StemSplitJob::progress);
+		QSignalSpy finishedSpy(&job, &StemSplitJob::finished);
+		QSignalSpy failedSpy(&job, &StemSplitJob::failed);
+
+		job.start();
+		QVERIFY2(pumpUntil([&job]() { return !job.running(); }, 20000),
+			"the cancelled snapshot never ended the job");
+
+		const QList<int> expected = {0, 40, 99, 100, 0, 25, 75, 75};
+		QCOMPARE(progressSpy.count(), static_cast<int>(expected.size()));
+		for (int i = 0; i < expected.size(); ++i)
+		{
+			QCOMPARE(progressSpy.at(i).count(), 1);
+			QCOMPARE(progressSpy.at(i).at(0).toInt(), expected[i]);
+		}
+		QCOMPARE(finishedSpy.count(), 0);
+		QCOMPARE(failedSpy.count(), 1);
+		QCOMPARE(failedSpy.at(0).at(0).toString(), QString("job j7 cancelled"));
+		// One submit plus one request per snapshot, and the job is over.
+		QCOMPARE(fake.requestCount(), 1 + static_cast<int>(snapshots.size()));
+		QVERIFY(!job.running());
+	}
+
+	// A status request the sidecar rejected: exactly its message, nothing
+	// added to the song, no further request. The same for a snapshot whose
+	// state is failed or cancelled, and for a port that stopped answering.
+	void failed_job_reports_the_sidecar_message()
+	{
+		using namespace lmms;
+		using namespace lmms::ai;
+
+		Song* song = Engine::getSong();
+		const int tracksBefore = static_cast<int>(song->tracks().size());
+		const int channelsBefore = static_cast<int>(Engine::mixer()->numChannels());
+
+		// The sidecar rejected the status request.
+		{
+			FakeSidecar fake;
+			QVERIFY(fake.ok());
+			fake.enqueue({202, "{\"job_id\":\"j7\"}", true, 0});
+			fake.enqueue({500, "{\"error\":{\"code\":\"backend_down\","
+				"\"message\":\"demucs is not running\",\"retryable\":false}}",
+				true, 0});
+
+			StemSplitJob job(fake.port(), "song.wav");
+			job.setPollInterval(50);
+			QSignalSpy finishedSpy(&job, &StemSplitJob::finished);
+			QSignalSpy failedSpy(&job, &StemSplitJob::failed);
+			job.start();
+			QVERIFY2(pumpUntil([&job]() { return !job.running(); }, 8000),
+				"the rejected status request never ended the job");
+
+			QCOMPARE(finishedSpy.count(), 0);
+			QCOMPARE(failedSpy.count(), 1);
+			QCOMPARE(failedSpy.at(0).at(0).toString(),
+				QString("backend_down: demucs is not running"));
+			QVERIFY(!job.running());
+			QCOMPARE(static_cast<int>(song->tracks().size()), tracksBefore);
+			QCOMPARE(static_cast<int>(Engine::mixer()->numChannels()),
+				channelsBefore);
+
+			pumpEventsFor(400);
+			QCOMPARE(fake.requestCount(), 2); // nothing was asked again
+			QCOMPARE(failedSpy.count(), 1);
+		}
+
+		// A snapshot whose state is terminal: the state decides, and a result
+		// object in it does not turn a failure into a success.
+		struct Case
+		{
+			QByteArray snapshot;
+			QString message;
+		};
+		const QList<Case> cases = {
+			{"{\"job_id\":\"j7\",\"state\":\"failed\",\"error\":{\"code\":"
+				"\"model\",\"message\":\"model not downloaded\",\"retryable\":"
+				"false}}", "job j7 failed: model not downloaded"},
+			{"{\"job_id\":\"j7\",\"state\":\"failed\",\"error\":\"boom\"}",
+				"job j7 failed"},
+			{"{\"job_id\":\"j7\",\"state\":\"failed\",\"error\":{\"code\":"
+				"\"model\",\"message\":7}}", "job j7 failed"},
+			{"{\"job_id\":\"j7\",\"state\":\"failed\",\"result\":{\"stems_"
+				"json\":\"/does/not/exist/stems.json\"}}", "job j7 failed"},
+			{"{\"job_id\":\"j7\",\"state\":\"cancelled\"}", "job j7 cancelled"},
+		};
+		for (const Case& testCase : cases)
+		{
+			FakeSidecar fake;
+			QVERIFY(fake.ok());
+			fake.enqueue({202, "{\"job_id\":\"j7\"}", true, 0});
+			fake.enqueue({200, testCase.snapshot, true, 0});
+
+			StemSplitJob job(fake.port(), "song.wav");
+			job.setPollInterval(50);
+			QSignalSpy finishedSpy(&job, &StemSplitJob::finished);
+			QSignalSpy failedSpy(&job, &StemSplitJob::failed);
+			job.start();
+			QVERIFY2(pumpUntil([&job]() { return !job.running(); }, 8000),
+				qPrintable(QStringLiteral("snapshot %1 never ended the job")
+					.arg(QString::fromUtf8(testCase.snapshot))));
+
+			QCOMPARE(finishedSpy.count(), 0);
+			QCOMPARE(failedSpy.count(), 1);
+			QCOMPARE(failedSpy.at(0).at(0).toString(), testCase.message);
+			QCOMPARE(fake.requestCount(), 2);
+			QCOMPARE(static_cast<int>(song->tracks().size()), tracksBefore);
+			QCOMPARE(static_cast<int>(Engine::mixer()->numChannels()),
+				channelsBefore);
+
+			// One terminal signal per job: a later start() asks for nothing.
+			job.start();
+			pumpEventsFor(200);
+			QCOMPARE(fake.requestCount(), 2);
+			QCOMPARE(failedSpy.count(), 1);
+			QVERIFY(!job.running());
+		}
+
+		// Nothing listening any more when the poll goes out.
+		{
+			FakeSidecar fake;
+			QVERIFY(fake.ok());
+			fake.enqueue({202, "{\"job_id\":\"j7\"}", true, 0});
+			fake.enqueue({200, "{\"job_id\":\"j7\",\"state\":\"running\","
+				"\"progress\":0.5}", true, 0});
+
+			StemSplitJob job(fake.port(), "song.wav");
+			job.setPollInterval(200);
+			QSignalSpy finishedSpy(&job, &StemSplitJob::finished);
+			QSignalSpy failedSpy(&job, &StemSplitJob::failed);
+			job.start();
+			QVERIFY2(pumpUntil([&fake]() { return fake.requestCount() >= 1; },
+				8000), "the submit never arrived");
+			const int port = fake.port();
+			fake.stopListening(); // the sidecar is gone for the next request
+
+			QVERIFY2(pumpUntil([&job]() { return !job.running(); }, 8000),
+				"the unreachable status request never ended the job");
+			QCOMPARE(finishedSpy.count(), 0);
+			QCOMPARE(failedSpy.count(), 1);
+			QCOMPARE(failedSpy.at(0).at(0).toString(),
+				QString("cannot reach http://127.0.0.1:%1/jobs/j7").arg(port));
+			QCOMPARE(static_cast<int>(song->tracks().size()), tracksBefore);
+		}
+
+		QCOMPARE(static_cast<int>(song->tracks().size()), tracksBefore);
+		QCOMPARE(static_cast<int>(Engine::mixer()->numChannels()),
+			channelsBefore);
+	}
+
+	// A done job loads the bundle and adds its tracks - sorted by name, on
+	// their own new channels - and leaves the track, the clip and the mixer
+	// channels that were already there, as well as the file that was split,
+	// exactly as they were.
+	void tracks_are_added_and_nothing_existing_changes()
+	{
+		using namespace lmms;
+		using namespace lmms::ai;
+
+		QTemporaryDir dir;
+		QVERIFY(dir.isValid());
+		const QString songFile = dir.path() + "/song.wav";
+		const QString bundleFile = dir.path() + "/stems.json";
+		QVERIFY(writeWav(songFile, 8820));
+		QVERIFY(writeWav(dir.path() + "/drums.wav", 4410));
+		QVERIFY(writeWav(dir.path() + "/bass.wav", 4410));
+		QVERIFY(writeFile(bundleFile,
+			"{\"schema\": 1, \"sample_rate\": 44100, \"channels\": 1,"
+			" \"frames\": 4410, \"stems\": ["
+			"{\"name\": \"drums\", \"file\": \"drums.wav\", \"frames\": 4410},"
+			" {\"name\": \"bass\", \"file\": \"bass.wav\", \"frames\": 4410}]}"));
+		const QByteArray songBefore = readFile(songFile);
+		const QByteArray bundleBefore = readFile(bundleFile);
+		QVERIFY(!songBefore.isEmpty());
+		QVERIFY(!bundleBefore.isEmpty());
+
+		// Something already in the song, which must not change.
+		Song* song = Engine::getSong();
+		auto kept = static_cast<SampleTrack*>(
+			Track::create(Track::Type::Sample, song));
+		QVERIFY(kept != nullptr);
+		kept->setName("keep me");
+		auto keptClip = static_cast<SampleClip*>(kept->createClip(TimePos(0)));
+		QVERIFY(keptClip != nullptr);
+		keptClip->setSampleFile(songFile);
+
+		const int tracksBefore = static_cast<int>(song->tracks().size());
+		const int channelsBefore = static_cast<int>(Engine::mixer()->numChannels());
+
+		FakeSidecar fake;
+		QVERIFY(fake.ok());
+		fake.enqueue({202, "{\"job_id\":\"j7\"}", true, 0});
+		fake.enqueue({200, doneSnapshot(bundleFile), true, 0});
+
+		StemSplitJob job(fake.port(), songFile);
+		job.setPollInterval(5);
+		QSignalSpy progressSpy(&job, &StemSplitJob::progress);
+		QSignalSpy finishedSpy(&job, &StemSplitJob::finished);
+		QSignalSpy failedSpy(&job, &StemSplitJob::failed);
+		job.start();
+		QVERIFY2(pumpUntil([&job]() { return !job.running(); }, 8000),
+			"the done snapshot never ended the job");
+
+		QCOMPARE(failedSpy.count(), 0);
+		QCOMPARE(finishedSpy.count(), 1);
+		QCOMPARE(finishedSpy.at(0).at(0).toInt(), 2);
+		QCOMPARE(progressSpy.count(), 0); // the done snapshot reports nothing
+		QCOMPARE(fake.requestCount(), 2);
+		QVERIFY(!job.running());
+
+		// The stems arrived, in the order loadStemBundle() sorted them.
+		const auto& tracks = song->tracks();
+		QCOMPARE(static_cast<int>(tracks.size()), tracksBefore + 2);
+		const QStringList order = {"bass", "drums"};
+		for (int i = 0; i < 2; ++i)
+		{
+			Track* track = tracks[tracksBefore + i];
+			QCOMPARE(static_cast<int>(track->type()),
+				static_cast<int>(Track::Type::Sample));
+			QCOMPARE(track->name(), order[i]);
+			QCOMPARE(track->numOfClips(), 1);
+			auto clip = static_cast<SampleClip*>(track->getClips().front());
+			QCOMPARE(clip->startPosition().getTicks(), 0);
+			QCOMPARE(PathUtil::toAbsolute(clip->sampleFile()),
+				PathUtil::toAbsolute(dir.path() + "/" + order[i] + ".wav"));
+
+			// Each stem got its own new mixer channel, named after it.
+			auto sampleTrack = static_cast<SampleTrack*>(track);
+			const int channelIndex = channelsBefore + i;
+			QCOMPARE(sampleTrack->mixerChannelModel()->value(), channelIndex);
+			QCOMPARE(Engine::mixer()->mixerChannel(channelIndex)->m_name,
+				order[i]);
+		}
+		QCOMPARE(static_cast<int>(Engine::mixer()->numChannels()),
+			channelsBefore + 2);
+
+		// The track and the clip that were there before are untouched, and so
+		// is the file that was split - this class never opens it.
+		QCOMPARE(kept->name(), QString("keep me"));
+		QCOMPARE(kept->numOfClips(), 1);
+		auto keptClipAfter = static_cast<SampleClip*>(kept->getClips().front());
+		QCOMPARE(PathUtil::toAbsolute(keptClipAfter->sampleFile()),
+			PathUtil::toAbsolute(songFile));
+		QCOMPARE(keptClipAfter->startPosition().getTicks(), 0);
+		QCOMPARE(readFile(songFile), songBefore);
+		QCOMPARE(readFile(bundleFile), bundleBefore);
+	}
+
+	// A done job whose stems_json cannot be read ends with loadStemBundle()'s
+	// own message and adds nothing - same for a bundle whose stem file is
+	// missing, and for a result or a stems_json the snapshot does not carry
+	// properly.
+	void stems_json_that_cannot_be_read_adds_nothing()
+	{
+		using namespace lmms;
+		using namespace lmms::ai;
+
+		QTemporaryDir dir;
+		QVERIFY(dir.isValid());
+		const QString bundleFile = dir.path() + "/stems.json";
+		QVERIFY(writeFile(bundleFile,
+			"{\"schema\": 1, \"sample_rate\": 44100, \"channels\": 1,"
+			" \"frames\": 4410, \"stems\": ["
+			"{\"name\": \"drums\", \"file\": \"drums.wav\", \"frames\": 4410}]}"));
+
+		Song* song = Engine::getSong();
+		const int tracksBefore = static_cast<int>(song->tracks().size());
+		const int channelsBefore = static_cast<int>(Engine::mixer()->numChannels());
+
+		struct Case
+		{
+			QByteArray snapshot;
+			QString message;
+		};
+		const QList<Case> cases = {
+			// The file is not there: the loader's message, unchanged.
+			{doneSnapshot("/no/such/dir/stems.json"),
+				"cannot read /no/such/dir/stems.json"},
+			// The bundle parses, but one of its stem files is not there -
+			// again the loader's own message.
+			{doneSnapshot(bundleFile),
+				QString("stem 'drums': missing file ") + dir.path()
+					+ "/drums.wav"},
+			// No result at all, and a result that is not an object: the state
+			// said done, but rule 6.1 calls both of these "no result".
+			{"{\"job_id\":\"j7\",\"state\":\"done\",\"progress\":1}",
+				"no result for job j7"},
+			{"{\"job_id\":\"j7\",\"state\":\"done\",\"result\":\"stems.json\"}",
+				"no result for job j7"},
+			// A result object whose stems_json is missing, empty or not a
+			// string.
+			{"{\"job_id\":\"j7\",\"state\":\"done\",\"result\":{\"out\":"
+				"\"stems.json\"}}", "no stems.json for job j7"},
+			{"{\"job_id\":\"j7\",\"state\":\"done\",\"result\":{\"stems_"
+				"json\":\"\"}}", "no stems.json for job j7"},
+			{"{\"job_id\":\"j7\",\"state\":\"done\",\"result\":{\"stems_"
+				"json\":7}}", "no stems.json for job j7"},
+		};
+
+		for (const Case& testCase : cases)
+		{
+			FakeSidecar fake;
+			QVERIFY(fake.ok());
+			fake.enqueue({202, "{\"job_id\":\"j7\"}", true, 0});
+			fake.enqueue({200, testCase.snapshot, true, 0});
+
+			StemSplitJob job(fake.port(), "song.wav");
+			job.setPollInterval(5);
+			QSignalSpy finishedSpy(&job, &StemSplitJob::finished);
+			QSignalSpy failedSpy(&job, &StemSplitJob::failed);
+			job.start();
+			QVERIFY2(pumpUntil([&job]() { return !job.running(); }, 8000),
+				qPrintable(QStringLiteral("snapshot %1 never ended the job")
+					.arg(QString::fromUtf8(testCase.snapshot))));
+
+			QCOMPARE(finishedSpy.count(), 0);
+			QCOMPARE(failedSpy.count(), 1);
+			QCOMPARE(failedSpy.at(0).at(0).toString(), testCase.message);
+			QCOMPARE(fake.requestCount(), 2);
+			QCOMPARE(static_cast<int>(song->tracks().size()), tracksBefore);
+			QCOMPARE(static_cast<int>(Engine::mixer()->numChannels()),
+				channelsBefore);
+		}
+	}
+
+	// A done job whose bundle has an empty stems list ends with the loader's
+	// "no stems", adds nothing, and asks for nothing more.
+	void empty_stem_list_adds_nothing()
+	{
+		using namespace lmms;
+		using namespace lmms::ai;
+
+		QTemporaryDir dir;
+		QVERIFY(dir.isValid());
+		const QString bundleFile = dir.path() + "/stems.json";
+		QVERIFY(writeFile(bundleFile,
+			"{\"schema\": 1, \"sample_rate\": 44100, \"channels\": 1,"
+			" \"frames\": 4410, \"stems\": []}"));
+
+		Song* song = Engine::getSong();
+		const int tracksBefore = static_cast<int>(song->tracks().size());
+		const int channelsBefore = static_cast<int>(Engine::mixer()->numChannels());
+
+		FakeSidecar fake;
+		QVERIFY(fake.ok());
+		fake.enqueue({202, "{\"job_id\":\"j7\"}", true, 0});
+		fake.enqueue({200, doneSnapshot(bundleFile), true, 0});
+
+		StemSplitJob job(fake.port(), "song.wav");
+		job.setPollInterval(5);
+		QSignalSpy finishedSpy(&job, &StemSplitJob::finished);
+		QSignalSpy failedSpy(&job, &StemSplitJob::failed);
+		job.start();
+		QVERIFY2(pumpUntil([&job]() { return !job.running(); }, 8000),
+			"the rejected bundle never ended the job");
+
+		QCOMPARE(finishedSpy.count(), 0);
+		QCOMPARE(failedSpy.count(), 1);
+		QCOMPARE(failedSpy.at(0).at(0).toString(), QString("no stems"));
+		QVERIFY(!job.running());
+
+		pumpEventsFor(400);
+		QCOMPARE(fake.requestCount(), 2); // no third request
+		QCOMPARE(failedSpy.count(), 1);
+		QCOMPARE(static_cast<int>(song->tracks().size()), tracksBefore);
+		QCOMPARE(static_cast<int>(Engine::mixer()->numChannels()),
+			channelsBefore);
+	}
+
+	// While one status request is out, no other request is: a sidecar that
+	// answers 300 ms late saw exactly the submit and that one. Its answer came
+	// after the job's deadline and is still handled as usual - the progress
+	// is reported - and only the next poll ends the job with the timeout.
+	void one_request_at_a_time_and_a_late_answer_still_counts()
+	{
+		using namespace lmms::ai;
+
+		FakeSidecar fake;
+		QVERIFY(fake.ok());
+		fake.enqueue({202, "{\"job_id\":\"j7\"}", true, 0});
+		fake.enqueue({200, "{\"job_id\":\"j7\",\"state\":\"running\","
+			"\"progress\":0.4}", true, 300});
+		fake.enqueue({200, "{\"job_id\":\"j7\",\"state\":\"running\","
+			"\"progress\":0.9}", true, 0});
+
+		StemSplitJob job(fake.port(), "song.wav");
+		job.setPollInterval(20);
+		job.setJobTimeout(100);
+		QSignalSpy progressSpy(&job, &StemSplitJob::progress);
+		QSignalSpy finishedSpy(&job, &StemSplitJob::finished);
+		QSignalSpy failedSpy(&job, &StemSplitJob::failed);
+		job.start();
+		QVERIFY2(pumpUntil([&job]() { return !job.running(); }, 8000),
+			"the late answer and the timeout never ended the job");
+
+		// Only the submit and the request that was answered late went out -
+		// nothing was asked while that one was still open.
+		QCOMPARE(fake.requestCount(), 2);
+		QVERIFY(fake.request(1).startsWith("GET /jobs/j7 HTTP/1.1\r\n"));
+
+		// The late running snapshot still reported its progress; the poll
+		// after it found the deadline passed and asked for nothing.
+		QCOMPARE(progressSpy.count(), 1);
+		QCOMPARE(progressSpy.at(0).at(0).toInt(), 40);
+		QCOMPARE(finishedSpy.count(), 0);
+		QCOMPARE(failedSpy.count(), 1);
+		QCOMPARE(failedSpy.at(0).at(0).toString(),
+			QString("sidecar job timed out after 100 ms"));
+		QVERIFY(!job.running());
+	}
+
+	// The poll interval is the timer's: set before start(), no second request
+	// can arrive within a second; set while the job runs, it counts from the
+	// next re-arm.
+	void poll_interval_is_the_timer_of_the_next_re_arm()
+	{
+		using namespace lmms::ai;
+
+		{
+			FakeSidecar fake;
+			QVERIFY(fake.ok());
+			fake.enqueue({202, "{\"job_id\":\"j7\"}", true, 0});
+			fake.enqueue({200, "{\"job_id\":\"j7\",\"state\":\"running\","
+				"\"progress\":0.5}", true, 0});
+
+			StemSplitJob job(fake.port(), "song.wav");
+			job.setPollInterval(60000);
+			QCOMPARE(job.pollInterval(), 60000);
+			job.start();
+			QVERIFY2(pumpUntil([&fake]() { return fake.requestCount() >= 1; },
+				8000), "the submit never arrived");
+			pumpEventsFor(600);
+			QCOMPARE(fake.requestCount(), 1); // no status within a second
+			QVERIFY(job.running());
+		}
+
+		{
+			FakeSidecar fake;
+			QVERIFY(fake.ok());
+			fake.enqueue({202, "{\"job_id\":\"j7\"}", true, 0});
+			for (int i = 0; i < 20; ++i)
+			{
+				fake.enqueue({200, "{\"job_id\":\"j7\",\"state\":\"running\","
+					"\"progress\":0.5}", true, 0});
+			}
+
+			StemSplitJob job(fake.port(), "song.wav");
+			job.setPollInterval(200);
+			job.start();
+			QVERIFY2(pumpUntil([&fake]() { return fake.requestCount() >= 2; },
+				8000), "the submit or the first status never arrived");
+			// The status request that was already armed with 200 ms still
+			// goes out; the interval of the re-arm after it is the new one.
+			job.setPollInterval(60000);
+			QVERIFY2(pumpUntil([&fake]() { return fake.requestCount() >= 3; },
+				8000), "the status request armed before the change never went out");
+			pumpEventsFor(1200);
+			QCOMPARE(fake.requestCount(), 3);
+			QVERIFY(job.running());
+		}
+	}
+
+	// The deadline is checked before every status request and only there: with
+	// a timeout of 0 the first poll fails after the submit, a running job ends
+	// with "sidecar job timed out after <jobTimeout> ms" without sending
+	// another request, and a timeout set while the job runs counts from the
+	// next poll.
+	void job_deadline_ends_the_job_before_the_next_request()
+	{
+		using namespace lmms::ai;
+
+		{
+			FakeSidecar fake;
+			QVERIFY(fake.ok());
+			fake.enqueue({202, "{\"job_id\":\"j7\"}", true, 0});
+			fake.enqueue({200, "{\"job_id\":\"j7\",\"state\":\"running\","
+				"\"progress\":0.5}", true, 0});
+
+			StemSplitJob job(fake.port(), "song.wav");
+			job.setPollInterval(5);
+			job.setJobTimeout(0);
+			QCOMPARE(job.jobTimeout(), 0);
+			QSignalSpy finishedSpy(&job, &StemSplitJob::finished);
+			QSignalSpy failedSpy(&job, &StemSplitJob::failed);
+			job.start();
+			QVERIFY2(pumpUntil([&job]() { return !job.running(); }, 8000),
+				"the timeout never ended the job");
+			QCOMPARE(fake.requestCount(), 1); // only the submit
+			QCOMPARE(finishedSpy.count(), 0);
+			QCOMPARE(failedSpy.count(), 1);
+			QCOMPARE(failedSpy.at(0).at(0).toString(),
+				QString("sidecar job timed out after 0 ms"));
+		}
+
+		{
+			FakeSidecar fake;
+			QVERIFY(fake.ok());
+			fake.enqueue({202, "{\"job_id\":\"j7\"}", true, 0});
+			for (int i = 0; i < 20; ++i)
+			{
+				fake.enqueue({200, "{\"job_id\":\"j7\",\"state\":\"queued\"}",
+					true, 0});
+			}
+
+			StemSplitJob job(fake.port(), "song.wav");
+			job.setPollInterval(50);
+			job.setJobTimeout(200);
+			QSignalSpy failedSpy(&job, &StemSplitJob::failed);
+			job.start();
+			QVERIFY2(pumpUntil([&job]() { return !job.running(); }, 8000),
+				"the timeout never ended the job");
+			QCOMPARE(failedSpy.count(), 1);
+			QCOMPARE(failedSpy.at(0).at(0).toString(),
+				QString("sidecar job timed out after 200 ms"));
+			// The submit plus the polls that were still inside the deadline,
+			// and the timed-out check itself sent nothing.
+			QVERIFY2(fake.requestCount() >= 2 && fake.requestCount() <= 6,
+				qPrintable(QStringLiteral("requests %1")
+					.arg(fake.requestCount())));
+			const int requests = fake.requestCount();
+			pumpEventsFor(400);
+			QCOMPARE(fake.requestCount(), requests);
+		}
+
+		{
+			FakeSidecar fake;
+			QVERIFY(fake.ok());
+			fake.enqueue({202, "{\"job_id\":\"j7\"}", true, 0});
+			fake.enqueue({200, "{\"job_id\":\"j7\",\"state\":\"running\","
+				"\"progress\":0.5}", true, 0});
+			fake.enqueue({200, "{\"job_id\":\"j7\",\"state\":\"running\","
+				"\"progress\":0.8}", true, 0});
+
+			StemSplitJob job(fake.port(), "song.wav");
+			job.setPollInterval(200);
+			QSignalSpy failedSpy(&job, &StemSplitJob::failed);
+			job.start();
+			QVERIFY2(pumpUntil([&fake]() { return fake.requestCount() >= 2; },
+				8000), "the first status never arrived");
+			// A new timeout counts from the next poll, and the message names
+			// the timeout in effect at that moment.
+			job.setJobTimeout(0);
+			QVERIFY2(pumpUntil([&job]() { return !job.running(); }, 8000),
+				"the new timeout never ended the job");
+			QCOMPARE(fake.requestCount(), 2);
+			QCOMPARE(failedSpy.count(), 1);
+			QCOMPARE(failedSpy.at(0).at(0).toString(),
+				QString("sidecar job timed out after 0 ms"));
+		}
+	}
+
+	// The job's clock runs from start(), not from the submit: an event loop
+	// that only gets to the submit after the whole deadline has passed still
+	// sends it - and the first poll after it ends the job. One request in all.
+	void start_without_an_event_loop_still_submits_once()
+	{
+		using namespace lmms::ai;
+
+		FakeSidecar fake;
+		QVERIFY(fake.ok());
+		fake.enqueue({202, "{\"job_id\":\"j7\"}", true, 0});
+		fake.enqueue({200, "{\"job_id\":\"j7\",\"state\":\"running\","
+			"\"progress\":0.5}", true, 0});
+
+		StemSplitJob job(fake.port(), "song.wav");
+		job.setPollInterval(10);
+		job.setJobTimeout(50);
+		QSignalSpy finishedSpy(&job, &StemSplitJob::finished);
+		QSignalSpy failedSpy(&job, &StemSplitJob::failed);
+		job.start();
+		spinWithoutEventsFor(300);
+		QCOMPARE(fake.requestCount(), 0); // nothing was sent without an event loop
+		QVERIFY(job.running());
+
+		QVERIFY2(pumpUntil([&job]() { return !job.running(); }, 8000),
+			"the submit and the timeout never finished the job");
+		QCOMPARE(fake.requestCount(), 1);
+		QCOMPARE(finishedSpy.count(), 0);
+		QCOMPARE(failedSpy.count(), 1);
+		QCOMPARE(failedSpy.at(0).at(0).toString(),
+			QString("sidecar job timed out after 50 ms"));
+	}
+};
+
+QTEST_GUILESS_MAIN(StemSplitJobTest)
+
+#include "StemSplitJobTest.moc"

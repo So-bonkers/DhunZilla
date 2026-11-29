@@ -86,6 +86,7 @@ set(LMMS_SRCS
 	core/Song.cpp
 	core/StemBundle.cpp
 	core/StemImport.cpp
+	core/StemSplitJob.cpp
 	core/TempoSyncKnobModel.cpp
 	core/ThreadPool.cpp
 	core/Timeline.cpp
