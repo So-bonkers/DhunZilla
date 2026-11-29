@@ -75,6 +75,11 @@ public:
 private:
 	Sample::PlaybackState m_state;
 	f_cnt_t m_frame = 0;
+	// the sample window this handle plays, fixed when it is constructed - the clip
+	// may be re-triggered (moving the sample's start- and end-frame) while this
+	// handle is still playing
+	f_cnt_t m_startFrame = 0;
+	f_cnt_t m_endFrame = 0;
 	Sample* m_sample = nullptr;
 	Track* m_track = nullptr;
 	PatternTrack* m_patternTrack = nullptr;

@@ -216,6 +216,16 @@ void SampleClip::toggleRecord()
 
 void SampleClip::playbackPositionChanged()
 {
+	// A running export must not be disturbed by notifications that belong to
+	// interactive playback: they would drop the play handle that is rendering the
+	// clip - leaving a gap of silence in the output - and re-trigger the clip from
+	// a rounded frame position. As in InstrumentTrack::processInEvent(), the
+	// export simply ignores them.
+	if ( Engine::getSong()->isExporting() )
+	{
+		return;
+	}
+
 	Engine::audioEngine()->removePlayHandlesOfTypes( getTrack(), PlayHandle::Type::SamplePlayHandle );
 	auto st = dynamic_cast<SampleTrack*>(getTrack());
 	st->setPlayingClips( false );

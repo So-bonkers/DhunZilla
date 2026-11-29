@@ -42,6 +42,13 @@ SamplePlayHandle::SamplePlayHandle(Sample* sample, bool ownAudioBusHandle)
 	{
 		setAudioBusHandle(new AudioBusHandle("SamplePlayHandle", false));
 	}
+
+	// Fix the sample window right here: SampleTrack::play() sets start- and end-frame
+	// before handing us the sample, and may move them again when it re-triggers the
+	// clip while we are still playing. Reading them live would change the length of a
+	// playback that has already started.
+	m_startFrame = m_sample->startFrame();
+	m_endFrame = m_sample->endFrame();
 }
 
 
@@ -136,7 +143,7 @@ bool SamplePlayHandle::isFromTrack( const Track * _track ) const
 
 f_cnt_t SamplePlayHandle::totalFrames() const
 {
-	return (m_sample->endFrame() - m_sample->startFrame()) *
+	return (m_endFrame - m_startFrame) *
 			(static_cast<float>(Engine::audioEngine()->outputSampleRate()) / m_sample->sampleRate());
 }
 

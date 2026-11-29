@@ -229,6 +229,13 @@ void SampleTrack::loadTrackSpecificSettings(const QDomElement & thisElem)
 
 void SampleTrack::updateClips()
 {
+	// like SampleClip::playbackPositionChanged(): a running export ignores
+	// notifications that belong to interactive playback
+	if ( Engine::getSong()->isExporting() )
+	{
+		return;
+	}
+
 	Engine::audioEngine()->removePlayHandlesOfTypes( this, PlayHandle::Type::SamplePlayHandle );
 	setPlayingClips( false );
 }
