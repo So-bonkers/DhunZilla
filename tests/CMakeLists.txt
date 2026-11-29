@@ -22,6 +22,7 @@ set(LMMS_TESTS
 	src/core/SongLoadTest.cpp
 	src/core/StemBundleTest.cpp
 	src/core/StemImportTest.cpp
+	src/core/StemIntegrityTest.cpp
 	src/core/StemResidualTest.cpp
 	src/core/StemSplitJobTest.cpp
 	src/core/TimelineTest.cpp
