@@ -167,7 +167,7 @@ void printHelp()
 		"  compress <in>                         Compress file <in>\n"
 		"  render <project> [options...]         Render given project file\n"
 		"  rendertracks <project> [options...]   Render each track to a different file\n"
-		"  importstems <json> <out> [--bpm N]    Make project <out> from stem bundle <json>\n"
+		"  importstems <json> <out> [--bpm N] [--source WAV]  Make project <out> from stem bundle <json>\n"
 		"  resave <in> <out>                     Load project <in> and save it as <out>\n"
 		"  upgrade <in> [out]                    Upgrade file <in> and save as <out>\n"
 		"                                        Standard out is used if no output file\n"
@@ -258,9 +258,10 @@ int main( int argc, char * * argv )
 	bool renderLoop = false;
 	bool renderTracks = false;
 	QString fileToLoad, fileToImport, renderOut, resaveOut, profilerOutputFile, configFile;
-	// importstems: the bundle file, the project to write and the tempo (0 = --bpm
-	// not given, MinTempo is 10, so 0 can never be a tempo)
-	QString importStemsJson, importStemsOut;
+	// importstems: the bundle file, the project to write, the source mix (empty =
+	// --source not given) and the tempo (0 = --bpm not given, MinTempo is 10, so
+	// 0 can never be a tempo)
+	QString importStemsJson, importStemsOut, importStemsSource;
 	int importStemsTempo = 0;
 
 	// first of two command-line parsing stages
@@ -496,21 +497,44 @@ int main( int argc, char * * argv )
 				return usageError( "Output file must end in .mmp or .mmpz" );
 			}
 
-			if( argc > i+1 && QString::fromLocal8Bit( argv[i+1] ) == "--bpm" )
+			// --bpm and --source are optional, come in any order and each take
+			// a value; anything else after <out> ends the option list.
+			while( argc > i+1 )
 			{
-				const int tempoIndex = i + 2;
+				const QString option = QString::fromLocal8Bit( argv[i+1] );
 
-				bool ok = false;
-				const int tempo = tempoIndex < argc
-					? QString::fromLocal8Bit( argv[tempoIndex] ).toInt( &ok )
-					: 0;
-				if( !ok || tempo < MinTempo || tempo > MaxTempo )
+				if( option == "--bpm" )
 				{
-					return usageError( "Invalid BPM (10-999)" );
-				}
+					const int tempoIndex = i + 2;
 
-				importStemsTempo = tempo;
-				i = tempoIndex;
+					bool ok = false;
+					const int tempo = tempoIndex < argc
+						? QString::fromLocal8Bit( argv[tempoIndex] ).toInt( &ok )
+						: 0;
+					if( !ok || tempo < MinTempo || tempo > MaxTempo )
+					{
+						return usageError( "Invalid BPM (10-999)" );
+					}
+
+					importStemsTempo = tempo;
+					i = tempoIndex;
+				}
+				else if( option == "--source" )
+				{
+					const int sourceIndex = i + 2;
+
+					if( sourceIndex >= argc )
+					{
+						return usageError( "No source file specified" );
+					}
+
+					importStemsSource = QString::fromLocal8Bit( argv[sourceIndex] );
+					i = sourceIndex;
+				}
+				else
+				{
+					break;
+				}
 			}
 		}
 		else if( arg == "--allowroot" )
@@ -845,11 +869,56 @@ int main( int argc, char * * argv )
 		}
 
 		const int stemTracks = addStemTracks( *bundle, Engine::getSong() );
-		const bool saved = Engine::getSong()->saveProjectFile( importStemsOut );
+
+		// --source: the stems never replay the mix they came from, so add the
+		// residual (source - sum(stems)) and the muted source itself. The
+		// residual WAV sits next to the project, with the project's own name.
+		bool sourceOk = true;
+		if( !importStemsSource.isEmpty() )
+		{
+			QString residualFile = importStemsOut;
+			if( residualFile.endsWith( ".mmpz" ) )
+			{
+				residualFile.chop( 5 );
+			}
+			else
+			{
+				residualFile.chop( 4 ); // ".mmp" - the extension was checked above
+			}
+			residualFile += "_residual.wav";
+
+			QString residualError;
+			if( writeStemResidual( *bundle, importStemsSource, residualFile,
+				&residualError ) )
+			{
+				addResidualAndOriginalTracks( residualFile, importStemsSource,
+					Engine::getSong() );
+			}
+			else
+			{
+				// nothing half-built is written out
+				fprintf( stderr, "Could not add source mix: %s\n",
+						residualError.toUtf8().constData() );
+				sourceOk = false;
+			}
+		}
+
+		bool saved = false;
+		if( sourceOk )
+		{
+			saved = Engine::getSong()->saveProjectFile( importStemsOut );
+		}
 
 		delete app;
 		Engine::destroy();
 		NotePlayHandleManager::free();
+
+		// a rejected source mix already printed its own error above, and
+		// wrote neither a project nor a residual file
+		if( !sourceOk )
+		{
+			return EXIT_FAILURE;
+		}
 
 		if( !saved )
 		{
