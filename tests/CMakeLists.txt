@@ -7,6 +7,7 @@ set(LMMS_TESTS
 	src/core/AiDataTest.cpp
 	src/core/AiSidecarClientTest.cpp
 	src/core/ArrayVectorTest.cpp
+	src/core/AudioAnalysisTest.cpp
 	src/core/AudioBufferTest.cpp
 	src/core/AudioEngineTeardownTest.cpp
 	src/core/AutomatableModelTest.cpp
