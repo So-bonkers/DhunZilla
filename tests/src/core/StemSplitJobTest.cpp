@@ -30,12 +30,14 @@
 #include <QCoreApplication>
 #include <QDeadlineTimer>
 #include <QByteArray>
+#include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QHostAddress>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QQueue>
+#include <QScopeGuard>
 #include <QStringList>
 #include <QTcpServer>
 #include <QTcpSocket>
@@ -329,11 +331,18 @@ void spinWithoutEventsFor(int milliseconds)
 	}
 }
 
-//! A done snapshot whose result names the bundle at `bundlePath`.
+//! A done snapshot in the shape the real sidecar answers (2026-11-30 run): the
+//! bundle it produced is result.stems_file, and the rest of that result object
+//! is present but means nothing to this job.
 QByteArray doneSnapshot(const QString& bundlePath)
 {
-	return QStringLiteral("{\"job_id\":\"j7\",\"state\":\"done\",\"progress\":1,"
-		"\"result\":{\"stems_json\":\"%1\"}}").arg(bundlePath).toUtf8();
+	static const QByteArray head = "{\"job_id\":\"j7\",\"backend\":\"mocksep\","
+		"\"task\":\"separate\",\"state\":\"done\",\"progress\":1.0,"
+		"\"result\":{\"artifacts\":{\"vocals\":\"/j/vocals.wav\","
+		"\"drums\":\"/j/drums.wav\",\"bass\":\"/j/bass.wav\","
+		"\"other\":\"/j/other.wav\"},\"raw_dir\":null,"
+		"\"provenance_file\":\"/j/provenance.json\",\"stems_file\":\"";
+	return head + bundlePath.toUtf8() + "\"}}";
 }
 
 } // namespace
@@ -406,8 +415,8 @@ private slots:
 		QCOMPARE(sent.value("task").toString(), QString("separate"));
 		const QJsonObject params = sent.value("params").toObject();
 		QCOMPARE(static_cast<int>(params.keys().count()), 1);
-		QVERIFY(params.keys() == QStringList({"input"}));
-		QCOMPARE(params.value("input").toString(), audioFile);
+		QVERIFY(params.keys() == QStringList({"audio_path"}));
+		QCOMPARE(params.value("audio_path").toString(), audioFile);
 
 		// The status request uses the job id the submit answered.
 		QVERIFY2(fake.request(1).startsWith("GET /jobs/j7 HTTP/1.1\r\n"),
@@ -459,7 +468,7 @@ private slots:
 			"{\"job_id\":\"j7\",\"state\":\"running\",\"progress\":\"50%\"}",
 			"{\"job_id\":\"j7\",\"state\":\"running\"}",
 			"{\"job_id\":\"j7\",\"state\":\"running\",\"progress\":0.4,"
-				"\"result\":{\"stems_json\":\"/does/not/exist/stems.json\"}}",
+				"\"result\":{\"stems_file\":\"/does/not/exist/stems.json\"}}",
 			"{\"job_id\":\"j7\",\"state\":\"running\",\"progress\":0.999}",
 			"{\"job_id\":\"j7\",\"state\":\"running\",\"progress\":1.5}",
 			"{\"job_id\":\"j7\",\"state\":\"running\",\"progress\":-0.5}",
@@ -557,7 +566,7 @@ private slots:
 			{"{\"job_id\":\"j7\",\"state\":\"failed\",\"error\":{\"code\":"
 				"\"model\",\"message\":7}}", "job j7 failed"},
 			{"{\"job_id\":\"j7\",\"state\":\"failed\",\"result\":{\"stems_"
-				"json\":\"/does/not/exist/stems.json\"}}", "job j7 failed"},
+				"file\":\"/does/not/exist/stems.json\"}}", "job j7 failed"},
 			{"{\"job_id\":\"j7\",\"state\":\"cancelled\"}", "job j7 cancelled"},
 		};
 		for (const Case& testCase : cases)
@@ -709,6 +718,9 @@ private slots:
 		}
 		QCOMPARE(static_cast<int>(Engine::mixer()->numChannels()),
 			channelsBefore + 2);
+		qDebug().noquote() << QStringLiteral("the real done snapshot added %1 "
+			"tracks: %2").arg(finishedSpy.at(0).at(0).toInt())
+			.arg(order.join(", "));
 
 		// The track and the clip that were there before are untouched, and so
 		// is the file that was split - this class never opens it.
@@ -722,11 +734,12 @@ private slots:
 		QCOMPARE(readFile(bundleFile), bundleBefore);
 	}
 
-	// A done job whose stems_json cannot be read ends with loadStemBundle()'s
+	// A done job whose stems_file cannot be read ends with loadStemBundle()'s
 	// own message and adds nothing - same for a bundle whose stem file is
-	// missing, and for a result or a stems_json the snapshot does not carry
-	// properly.
-	void stems_json_that_cannot_be_read_adds_nothing()
+	// missing, for a result or a stems_file the snapshot does not carry
+	// properly, and for a result that names the bundle under the old key the
+	// real sidecar never sends.
+	void stems_file_that_cannot_be_read_adds_nothing()
 	{
 		using namespace lmms;
 		using namespace lmms::ai;
@@ -763,14 +776,21 @@ private slots:
 				"no result for job j7"},
 			{"{\"job_id\":\"j7\",\"state\":\"done\",\"result\":\"stems.json\"}",
 				"no result for job j7"},
-			// A result object whose stems_json is missing, empty or not a
+			// A result object whose stems_file is missing, empty or not a
 			// string.
 			{"{\"job_id\":\"j7\",\"state\":\"done\",\"result\":{\"out\":"
 				"\"stems.json\"}}", "no stems.json for job j7"},
 			{"{\"job_id\":\"j7\",\"state\":\"done\",\"result\":{\"stems_"
-				"json\":\"\"}}", "no stems.json for job j7"},
+				"file\":\"\"}}", "no stems.json for job j7"},
 			{"{\"job_id\":\"j7\",\"state\":\"done\",\"result\":{\"stems_"
-				"json\":7}}", "no stems.json for job j7"},
+				"file\":7}}", "no stems.json for job j7"},
+			{"{\"job_id\":\"j7\",\"state\":\"done\",\"result\":{\"stems_"
+				"file\":null}}", "no stems.json for job j7"},
+			// A result that names the bundle under the old key only: that file
+			// is here and would load, and the job still has no bundle.
+			{QStringLiteral("{\"job_id\":\"j7\",\"state\":\"done\",\"progress\":1,"
+				"\"result\":{\"stems_json\":\"%1\"}}").arg(bundleFile).toUtf8(),
+				"no stems.json for job j7"},
 		};
 
 		for (const Case& testCase : cases)
@@ -797,6 +817,77 @@ private slots:
 			QCOMPARE(static_cast<int>(Engine::mixer()->numChannels()),
 				channelsBefore);
 		}
+	}
+
+	// A "done" snapshot whose stems_file is not an absolute path ends the job
+	// naming that value exactly as it was sent, before the path is opened
+	// anywhere. The working directory is a directory that DOES hold a loadable
+	// bundle - two stem tracks and all - so an implementation that resolved the
+	// relative path against it would end with finished(2) and add two tracks
+	// from a bundle that has nothing to do with the job.
+	void a_relative_stems_file_names_it_and_adds_nothing()
+	{
+		using namespace lmms;
+		using namespace lmms::ai;
+
+		QTemporaryDir dir;
+		QVERIFY(dir.isValid());
+		const QString bundleFile = dir.path() + "/stems.json";
+		QVERIFY(writeWav(dir.path() + "/drums.wav", 4410));
+		QVERIFY(writeWav(dir.path() + "/bass.wav", 4410));
+		QVERIFY(writeFile(bundleFile,
+			"{\"schema\": 1, \"sample_rate\": 44100, \"channels\": 1,"
+			" \"frames\": 4410, \"stems\": ["
+			"{\"name\": \"drums\", \"file\": \"drums.wav\", \"frames\": 4410},"
+			" {\"name\": \"bass\", \"file\": \"bass.wav\", \"frames\": 4410}]}"));
+
+		// The CWD holds that bundle, and it goes back whatever this slot does.
+		const QString workingDirectoryBefore = QDir::currentPath();
+		QVERIFY(QDir::setCurrent(dir.path()));
+		const auto workingDirectoryGuard = qScopeGuard(
+			[workingDirectoryBefore]() { QDir::setCurrent(workingDirectoryBefore); });
+
+		Song* song = Engine::getSong();
+		const int tracksBefore = static_cast<int>(song->tracks().size());
+		const int channelsBefore = static_cast<int>(Engine::mixer()->numChannels());
+
+		const QStringList relativePaths = {"stems.json", "./stems.json",
+			"./sub dir/../stems.json", "jobs/stems.json", "."};
+		for (const QString& relativePath : relativePaths)
+		{
+			FakeSidecar fake;
+			QVERIFY(fake.ok());
+			fake.enqueue({202, "{\"job_id\":\"j7\"}", true, 0});
+			fake.enqueue({200, doneSnapshot(relativePath), true, 0});
+
+			StemSplitJob job(fake.port(), "song.wav");
+			job.setPollInterval(5);
+			QSignalSpy progressSpy(&job, &StemSplitJob::progress);
+			QSignalSpy finishedSpy(&job, &StemSplitJob::finished);
+			QSignalSpy failedSpy(&job, &StemSplitJob::failed);
+			job.start();
+			QVERIFY2(pumpUntil([&job]() { return !job.running(); }, 8000),
+				qPrintable(QStringLiteral("stems_file \"%1\" never ended the job")
+					.arg(relativePath)));
+
+			QCOMPARE(finishedSpy.count(), 0);
+			QCOMPARE(progressSpy.count(), 0);
+			QCOMPARE(failedSpy.count(), 1); // exactly one signal, and it is this
+			QCOMPARE(failedSpy.at(0).at(0).toString(),
+				QString("stems_file must be an absolute path: ") + relativePath);
+			qDebug().noquote() << QStringLiteral("a done snapshot with "
+				"stems_file \"%1\" ended with: %2").arg(relativePath)
+				.arg(failedSpy.at(0).at(0).toString());
+			QVERIFY(!job.running());
+
+			pumpEventsFor(400);
+			QCOMPARE(fake.requestCount(), 2); // no third request
+			QCOMPARE(failedSpy.count(), 1);
+			QCOMPARE(static_cast<int>(song->tracks().size()), tracksBefore);
+			QCOMPARE(static_cast<int>(Engine::mixer()->numChannels()),
+				channelsBefore);
+		}
+
 	}
 
 	// A done job whose bundle has an empty stems list ends with the loader's

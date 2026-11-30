@@ -44,17 +44,19 @@ namespace ai {
 		127.0.0.1 only. This class never starts or stops a sidecar - the
 		caller owns it and hands its port over.
 	\param audioFile The file to split, sent as the job's only parameter
-		"input" exactly as given: a relative path stays relative.
+		"audio_path" exactly as given: a relative path stays relative.
 	\param parent Usual QObject parent.
 
 	`start()` submits `{"backend": "demucs", "task": "separate", "params":
-	{"input": <audioFile>}}`, then asks for the job snapshot once per
-	pollInterval() until the job reports a terminal state: on "done" the
-	stem bundle named by the result's "stems_json" goes through
-	loadStemBundle() and addStemTracks() into Engine::getSong(), any other
-	terminal state ends the job with the sidecar's own message. One job sends
-	at most one request at a time and ends with exactly one of finished() and
-	failed().
+	{"audio_path": <audioFile>}}`, then asks for the job snapshot once per
+	pollInterval() until the job reports a terminal state: on "done" the stem
+	bundle named by the result's "stems_file" goes through loadStemBundle() and
+	addStemTracks() into Engine::getSong(), any other terminal state ends the
+	job with the sidecar's own message. A "stems_file" that is not an absolute
+	path ends the job naming it, because a sidecar run with a relative
+	"--jobs-dir" answers with relative paths and this class does not guess
+	which directory they are relative to. One job sends at most one request at
+	a time and ends with exactly one of finished() and failed().
 
 	Everything runs on the thread that owns the object, and adding the tracks
 	needs an initialized engine (like addStemTracks), so a job must never be

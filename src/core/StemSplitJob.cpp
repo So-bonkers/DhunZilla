@@ -26,6 +26,7 @@
 
 #include "StemSplitJob.h"
 
+#include <QDir>
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QPointer>
@@ -122,10 +123,11 @@ bool StemSplitJob::running() const
 
 void StemSplitJob::submit()
 {
-	// "input" is the path exactly as the constructor got it - a relative path
+	// "audio_path" is the sidecar's one parameter for a separate job, and it
+	// carries the path exactly as the constructor got it - a relative path
 	// stays relative, nothing is cleaned or resolved.
 	QJsonObject params;
-	params.insert("input", m_audioFile);
+	params.insert("audio_path", m_audioFile);
 
 	// The client waits with a nested event loop, so the job can be destroyed
 	// while this request is out - by a cancel, by the window that owns it, by
@@ -200,15 +202,27 @@ void StemSplitJob::poll()
 			failWith(QStringLiteral("no result for job %1").arg(m_jobId));
 			return;
 		}
-		const QJsonValue stemsValue = resultValue.toObject().value("stems_json");
+		const QJsonValue stemsValue = resultValue.toObject().value("stems_file");
 		if (!stemsValue.isString() || stemsValue.toString().isEmpty())
 		{
 			failWith(QStringLiteral("no stems.json for job %1").arg(m_jobId));
 			return;
 		}
+		// The path is used exactly as the sidecar sent it, and only if it is
+		// absolute. A relative one - what a sidecar started with a relative
+		// --jobs-dir answers with - would be resolved against this process's
+		// current directory and could load a bundle that has nothing to do with
+		// the job, so the job names it instead of guessing where it belongs.
+		const QString stemsFile = stemsValue.toString();
+		if (!QDir::isAbsolutePath(stemsFile))
+		{
+			failWith(QStringLiteral("stems_file must be an absolute path: %1")
+				.arg(stemsFile));
+			return;
+		}
 
 		QString loadError;
-		const auto bundle = loadStemBundle(stemsValue.toString(), &loadError);
+		const auto bundle = loadStemBundle(stemsFile, &loadError);
 		if (!bundle)
 		{
 			failWith(loadError);
