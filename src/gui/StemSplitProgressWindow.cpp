@@ -48,6 +48,14 @@ namespace
 
 constexpr auto sidecarPortVariable = "LMMS_AI_SIDECAR_PORT";
 
+//! Job timeout of a split started from a clip, in milliseconds - one hour.
+//! Measured on 2026-11-30: Demucs on the CPU needs more than 466 s for a
+//! 180 s song, already past the job's 300000 ms default. The sidecar gives
+//! its own jobs 1800 s, so a job that is genuinely stuck ends first with the
+//! sidecar's own message - this deadline only catches what the sidecar does
+//! not.
+constexpr int splitStemsJobTimeoutMs = 3600000;
+
 //! The port of the sidecar to ask, looked up in the environment on every call
 //! and never kept: a bare number in 1..65535, blanks around it ignored. False
 //! means that there is no usable port at all - unset, empty, blanks, letters,
@@ -190,6 +198,11 @@ StemSplitProgressWindow* StemSplitProgressWindow::startStemSplit(SampleClip* cli
 	window->show();
 	if (job)
 	{
+		// A normal song takes the sidecar far longer than the job's default
+		// timeout, so the deadline has to be in place before start() - it is
+		// counted from start() and checked before every status request. The
+		// poll interval stays at the job's default.
+		job->setJobTimeout(splitStemsJobTimeoutMs);
 		job->start();
 	}
 	return window;

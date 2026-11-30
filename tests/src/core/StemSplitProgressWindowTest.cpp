@@ -683,6 +683,62 @@ private slots:
 
 		delete window;
 	}
+
+	// The job that startStemSplit() starts gets a one hour job timeout: a
+	// normal song takes the sidecar far longer than the job's default 300000 ms
+	// (measured 2026-11-30: Demucs on the CPU needs more than 466 s for a
+	// 180 s song), while the sidecar's own 1800 s limit ends a genuinely stuck
+	// job first, with its own message. The long timeout belongs to the split
+	// started from a clip, not to the class: a job nobody started through
+	// startStemSplit() still reports the defaults 300000 and 500.
+	// No events are processed between startStemSplit() and the delete - the
+	// submit timer is armed for 0 ms, so one turn of the event loop would let a
+	// request leave; the two numbers off the started job are the proof, and no
+	// connection is attempted anywhere.
+	void the_split_stems_job_gets_a_one_hour_timeout()
+	{
+		using namespace lmms;
+		using namespace lmms::gui;
+
+		QTemporaryDir dir;
+		QVERIFY(dir.isValid());
+		const QString audioFile = dir.path() + "/clip.wav";
+		QVERIFY(writeWav(audioFile, 8820));
+
+		Song* song = Engine::getSong();
+		SampleClip* clip = newClip(song);
+		clip->setSampleFile(audioFile);
+		QVERIFY(StemSplitProgressWindow::canSplitStems(clip));
+
+		qputenv("LMMS_AI_SIDECAR_PORT", "4711");
+		StemSplitProgressWindow* window =
+			StemSplitProgressWindow::startStemSplit(clip, nullptr);
+		qunsetenv("LMMS_AI_SIDECAR_PORT");
+		QVERIFY(window != nullptr);
+		QVERIFY(window->hasJob());
+
+		// The window owns the started job as a child - that is the job taken
+		// out of it here.
+		auto job = window->findChild<lmms::ai::StemSplitJob*>();
+		Q_CHECK_PTR(job);
+		QCOMPARE(job->jobTimeout(), 3600000);
+		QCOMPARE(job->pollInterval(), 500);
+		QCOMPARE(job->running(), true);
+		qDebug().noquote() << QStringLiteral("the started job: jobTimeout() %1, "
+			"pollInterval() %2, running() %3").arg(job->jobTimeout())
+			.arg(job->pollInterval()).arg(job->running() ? "true" : "false");
+
+		// A job that was not started through startStemSplit() keeps the
+		// class's own defaults.
+		ai::StemSplitJob byHand(1, "/does/not/matter.wav");
+		QCOMPARE(byHand.jobTimeout(), 300000);
+		QCOMPARE(byHand.pollInterval(), 500);
+		qDebug().noquote() << QStringLiteral("a job by hand: jobTimeout() %1, "
+			"pollInterval() %2").arg(byHand.jobTimeout())
+			.arg(byHand.pollInterval());
+
+		delete window; // and its job with it
+	}
 };
 
 QTEST_MAIN(StemSplitProgressWindowTest)
