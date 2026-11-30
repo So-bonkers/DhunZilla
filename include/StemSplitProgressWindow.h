@@ -27,6 +27,7 @@
 #ifndef LMMS_STEM_SPLIT_PROGRESS_WINDOW_H
 #define LMMS_STEM_SPLIT_PROGRESS_WINDOW_H
 
+#include <QPointer>
 #include <QString>
 #include <QWidget>
 
@@ -70,6 +71,12 @@ namespace gui
 	never destroys itself: after Cancel, after closing and after a finished
 	job it is hidden and still a child of its parent, and only the job goes
 	away - through deleteLater(), because a request may still be out.
+
+	`startStemSplit()` remembers the clip the split was started for, and once
+	the job has added its stem tracks the window mutes that one clip, so that
+	the original loop is not heard under its own stems. Only a clip started
+	this way is ever muted - and only when tracks actually arrived. A clip the
+	user deleted meanwhile (or a deleted track) simply leaves nothing to mute.
 */
 class LMMS_EXPORT StemSplitProgressWindow : public QWidget
 {
@@ -101,7 +108,10 @@ public:
 public slots:
 	void updatePercent( int percent );
 	void showFailure( const QString& error );
-	void jobFinished();
+	//! The job is over and its stem tracks are in the song: the window lets go
+	//! of it, hides itself and mutes the clip the split was started for - but
+	//! only when `tracks` says at least one track arrived.
+	void jobFinished( int tracks );
 	void cancel();
 
 protected:
@@ -117,6 +127,12 @@ private:
 	QPushButton* m_cancelButton;
 
 	ai::StemSplitJob* m_job;
+
+	//! The clip this window was started for, set by `startStemSplit()` alone. A
+	//! QPointer because the user can delete that clip - or its whole track -
+	//! while the job is still running, and then there is simply nothing to
+	//! mute. A window built by hand knows no clip.
+	QPointer<SampleClip> m_splitClip;
 };
 
 } // namespace gui

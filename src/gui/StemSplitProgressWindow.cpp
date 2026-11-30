@@ -177,6 +177,9 @@ StemSplitProgressWindow* StemSplitProgressWindow::startStemSplit(SampleClip* cli
 		: nullptr;
 
 	auto window = new StemSplitProgressWindow(job, parent);
+	// The one place this clip is remembered: the mute belongs to "the user
+	// started this split for this clip", so nothing else ever sets it.
+	window->m_splitClip = clip;
 	if (!job)
 	{
 		window->showFailure(tr("no AI sidecar port set (LMMS_AI_SIDECAR_PORT)"));
@@ -209,11 +212,22 @@ void StemSplitProgressWindow::showFailure(const QString& error)
 }
 
 
-void StemSplitProgressWindow::jobFinished()
+void StemSplitProgressWindow::jobFinished(int tracks)
 {
 	// The stems are in the song by now; this window is through with the job.
 	letGoOfJob();
 	hide();
+
+	// Only a split that actually brought tracks mutes anything, and only the
+	// clip this window was started for - a window built by hand knows no clip,
+	// and a clip (or a whole track) the user deleted meanwhile is null here.
+	// setMuted() is the clip's own model and journals the old value itself, so
+	// one undo takes the mute back; a clip that was muted already stays as it
+	// is and journals nothing.
+	if (tracks >= 1 && m_splitClip != nullptr)
+	{
+		m_splitClip->setMuted(true);
+	}
 }
 
 

@@ -43,6 +43,7 @@
 
 #include "Engine.h"
 #include "PathUtil.h"
+#include "ProjectJournal.h"
 #include "SampleBuffer.h"
 #include "SampleClip.h"
 #include "SampleFrame.h"
@@ -116,6 +117,30 @@ lmms::SampleClip* newClip(lmms::Song* song)
 	auto clip = static_cast<lmms::SampleClip*>(track->createClip(lmms::TimePos(0)));
 	Q_CHECK_PTR(clip);
 	return clip;
+}
+
+//! How many clips of the whole song are muted right now, out of how many in
+//! total.
+int mutedClipCount(lmms::Song* song, int* totalOut = nullptr)
+{
+	int muted = 0;
+	int total = 0;
+	for (lmms::Track* track : song->tracks())
+	{
+		for (lmms::Clip* clip : track->getClips())
+		{
+			++total;
+			if (clip->isMuted())
+			{
+				++muted;
+			}
+		}
+	}
+	if (totalOut != nullptr)
+	{
+		*totalOut = total;
+	}
+	return muted;
 }
 
 //! The menu item `addSplitStemsAction()` added, or null if it is not there.
@@ -239,7 +264,9 @@ private slots:
 	// and what the job reports through progress() and failed() lands in the two
 	// visible labels of the window - the same strings the getters answer. When
 	// the job is finished the window is hidden and has given up the job, but it
-	// is still the same object.
+	// is still the same object. A finished job mutes the clip the split was
+	// started for - this window was built by hand, so it knows no clip and
+	// mutes nothing, which is what the next slot checks for the other half.
 	void window_shows_percent_and_error_from_the_job()
 	{
 		using namespace lmms::ai;
@@ -496,6 +523,165 @@ private slots:
 		}
 		qunsetenv("LMMS_AI_SIDECAR_PORT");
 		QCOMPARE(static_cast<int>(song->tracks().size()), tracksNow);
+	}
+
+	// What a finished job does to the clip the split was started for: it mutes
+	// that one clip, once the job really added tracks. Through startStemSplit()
+	// (no port, so the window has no job and its jobFinished() is reached
+	// directly): 0 tracks mute nothing at all, 1 track mutes the split clip and
+	// nothing else - not its track, not the other clip of that track, not the
+	// clip of the same sample file on another track - and leaves name,
+	// position, length, sample file, track, solo and auto-resize of that clip
+	// as they were. A window built by hand knows no clip and mutes nothing even
+	// around a job for that very file. The mute is one undo step taken by the
+	// clip's own model, a second finished adds no second step, and a clip the
+	// user had muted is never toggled.
+	void the_finished_job_mutes_only_the_clip_that_was_split()
+	{
+		using namespace lmms;
+		using namespace lmms::gui;
+
+		QTemporaryDir dir;
+		QVERIFY(dir.isValid());
+		const QString audioFile = dir.path() + "/clip.wav";
+		QVERIFY(writeWav(audioFile, 8820));
+
+		Song* song = Engine::getSong();
+		const int tracksBefore = static_cast<int>(song->tracks().size());
+
+		// One sample track with two clips of the same sample file...
+		auto track = static_cast<SampleTrack*>(
+			Track::create(Track::Type::Sample, song));
+		Q_CHECK_PTR(track);
+		auto splitClip = static_cast<SampleClip*>(track->createClip(TimePos(0)));
+		Q_CHECK_PTR(splitClip);
+		auto otherOnTheSameTrack =
+			static_cast<SampleClip*>(track->createClip(TimePos(192)));
+		Q_CHECK_PTR(otherOnTheSameTrack);
+		// ... and that very file again on a second track.
+		auto otherTrack = static_cast<SampleTrack*>(
+			Track::create(Track::Type::Sample, song));
+		Q_CHECK_PTR(otherTrack);
+		auto sameFileElsewhere =
+			static_cast<SampleClip*>(otherTrack->createClip(TimePos(0)));
+		Q_CHECK_PTR(sameFileElsewhere);
+		for (SampleClip* clip : {splitClip, otherOnTheSameTrack,
+			sameFileElsewhere})
+		{
+			clip->setSampleFile(audioFile);
+			QVERIFY(StemSplitProgressWindow::canSplitStems(clip));
+		}
+		QVERIFY2(splitClip->getTrack() == track &&
+			otherOnTheSameTrack->getTrack() == track &&
+			sameFileElsewhere->getTrack() == otherTrack,
+			"the clips are not on the tracks they were made for");
+
+		// startStemSplit() is the only place a window learns its clip.
+		qputenv("LMMS_AI_SIDECAR_PORT", "");
+		StemSplitProgressWindow* window =
+			StemSplitProgressWindow::startStemSplit(splitClip, nullptr);
+		qunsetenv("LMMS_AI_SIDECAR_PORT");
+		QVERIFY(window != nullptr);
+		QVERIFY(!window->hasJob());
+		// The two tracks made above are all the song has gained.
+		QCOMPARE(static_cast<int>(song->tracks().size()), tracksBefore + 2);
+
+		const QString name = splitClip->name();
+		const int position = splitClip->startPosition().getTicks();
+		const int length = splitClip->length().getTicks();
+		const QString sampleFile = splitClip->sampleFile();
+		Track* splitTrack = splitClip->getTrack();
+		const bool solo = splitClip->isSolo();
+		const bool autoResize = splitClip->getAutoResize();
+
+		// Not a single track arrived: nothing anywhere is muted.
+		window->jobFinished(0);
+		int totalClips = 0;
+		const int mutedAfterZero = mutedClipCount(song, &totalClips);
+		QCOMPARE(mutedAfterZero, 0);
+		QCOMPARE(splitClip->isMuted(), false);
+		QCOMPARE(otherOnTheSameTrack->isMuted(), false);
+		QCOMPARE(sameFileElsewhere->isMuted(), false);
+		QCOMPARE(splitTrack->isMuted(), false);
+		QCOMPARE(otherTrack->isMuted(), false);
+
+		// A window constructed by hand knows no clip - not even with a job for
+		// that very sample file - so it mutes nothing. (That job is never
+		// started, so nothing is sent anywhere.)
+		{
+			auto byHand = new StemSplitProgressWindow(
+				new lmms::ai::StemSplitJob(1, PathUtil::toAbsolute(audioFile)),
+				nullptr);
+			byHand->jobFinished(4);
+			QCOMPARE(splitClip->isMuted(), false);
+			QCOMPARE(otherOnTheSameTrack->isMuted(), false);
+			QCOMPARE(sameFileElsewhere->isMuted(), false);
+			delete byHand; // and its job with it
+		}
+
+		// One track is enough: the clip that was split is muted, and it alone -
+		// out of every clip of every track of the song.
+		window->jobFinished(1);
+		const int mutedAfterOne = mutedClipCount(song);
+		QCOMPARE(mutedAfterOne, 1);
+		QCOMPARE(splitClip->isMuted(), true);
+		QCOMPARE(otherOnTheSameTrack->isMuted(), false);
+		QCOMPARE(sameFileElsewhere->isMuted(), false);
+		QCOMPARE(splitTrack->isMuted(), false);
+		QCOMPARE(otherTrack->isMuted(), false);
+		QVERIFY(!window->hasJob());
+		QVERIFY(!window->isVisible());
+
+		// Nothing else about that clip changed - it is only muted.
+		QCOMPARE(splitClip->name(), name);
+		QCOMPARE(splitClip->startPosition().getTicks(), position);
+		QCOMPARE(splitClip->length().getTicks(), length);
+		QCOMPARE(splitClip->sampleFile(), sampleFile);
+		QVERIFY(splitClip->getTrack() == splitTrack);
+		QCOMPARE(splitClip->isSolo(), solo);
+		QCOMPARE(splitClip->getAutoResize(), autoResize);
+
+		// One undo - the checkpoint the clip's own model took - unmutes it, and
+		// the clip is still the same clip in the same track.
+		QVERIFY(Engine::projectJournal()->canUndo());
+		Engine::projectJournal()->undo();
+		const int mutedAfterUndo = mutedClipCount(song);
+		QCOMPARE(mutedAfterUndo, 0);
+		QCOMPARE(splitClip->isMuted(), false);
+		QCOMPARE(splitClip->name(), name);
+		QCOMPARE(splitClip->startPosition().getTicks(), position);
+		QCOMPARE(splitClip->length().getTicks(), length);
+		QCOMPARE(splitClip->sampleFile(), sampleFile);
+		QVERIFY(splitClip->getTrack() == splitTrack);
+
+		// A second finished for the same window mutes again and journals no
+		// second step: after two of them, one undo still unmutes.
+		window->jobFinished(1);
+		window->jobFinished(1);
+		QCOMPARE(splitClip->isMuted(), true);
+		QVERIFY(Engine::projectJournal()->canUndo());
+		Engine::projectJournal()->undo();
+		QCOMPARE(splitClip->isMuted(), false);
+
+		// A clip the user had muted stays muted - it is never toggled - and the
+		// finished job put no second step on the journal: the one undo below is
+		// the user's own mute.
+		splitClip->setMuted(true);
+		window->jobFinished(1);
+		QCOMPARE(splitClip->isMuted(), true);
+		QCOMPARE(mutedClipCount(song), 1);
+		Engine::projectJournal()->undo();
+		QCOMPARE(splitClip->isMuted(), false);
+
+		// And no track came with any of this.
+		QCOMPARE(static_cast<int>(song->tracks().size()), tracksBefore + 2);
+		qDebug().noquote() << QStringLiteral("of %1 clips in the song: "
+			"jobFinished(0) left %2 muted, jobFinished(1) left %3 muted (the "
+			"split clip; its track and both other clips unmuted), one undo back "
+			"to %4 muted").arg(totalClips).arg(mutedAfterZero)
+			.arg(mutedAfterOne).arg(mutedAfterUndo);
+
+		delete window;
 	}
 };
 
