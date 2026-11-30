@@ -21,6 +21,7 @@ set(LMMS_TESTS
 	src/core/EstimateTempoTest.cpp
 	src/core/Loudness1770Test.cpp
 	src/core/MathTest.cpp
+	src/core/MidiFileReaderTest.cpp
 	src/core/ProjectSummaryTest.cpp
 	src/core/ProjectVersionTest.cpp
 	src/core/QuantizeNotesTest.cpp
