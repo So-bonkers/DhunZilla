@@ -28,6 +28,7 @@
 
 #include <QJsonObject>
 #include <QJsonValue>
+#include <QPointer>
 
 #include "AiSidecarClient.h"
 #include "Engine.h"
@@ -126,12 +127,32 @@ void StemSplitJob::submit()
 	QJsonObject params;
 	params.insert("input", m_audioFile);
 
+	// The client waits with a nested event loop, so the job can be destroyed
+	// while this request is out - by a cancel, by the window that owns it, by
+	// a deleteLater() that loop runs itself. The guard of this object says
+	// whether the code below may still touch it; a job that is gone stops
+	// here without a message and without a signal.
+	const QPointer<StemSplitJob> self = this;
+
 	QString error;
-	if (!submitJob(m_port, "demucs", "separate", params, &m_jobId, &error))
+	// The id comes back through a local: submitJob() writes it only after its
+	// own wait, so writing into a member of a job that died during the wait
+	// would be a write into freed memory.
+	QString jobId;
+	if (!submitJob(m_port, "demucs", "separate", params, &jobId, &error))
 	{
+		if (self.isNull())
+		{
+			return;
+		}
 		failWith(error);
 		return;
 	}
+	if (self.isNull())
+	{
+		return;
+	}
+	m_jobId = jobId;
 	m_pollTimer.start(m_pollIntervalMs);
 }
 
@@ -151,10 +172,22 @@ void StemSplitJob::poll()
 	// requests.
 	QJsonObject status;
 	QString error;
+	// Same guard as in submit(): this request is answered through a nested
+	// event loop, and anything that ran in that window may have destroyed the
+	// job. Nothing between the call and its check touches this object.
+	const QPointer<StemSplitJob> self = this;
 	if (!jobStatus(m_port, m_jobId, &status, &error))
 	{
+		if (self.isNull())
+		{
+			return;
+		}
 		failWith(error);
 		return;
+	}
+	if (self.isNull())
+	{
+		return; // the whole snapshot is dropped: nothing is added, nothing is emitted
 	}
 
 	// The "state" string decides, not the presence of a result.
@@ -213,6 +246,12 @@ void StemSplitJob::poll()
 	if (progressValue.isDouble())
 	{
 		emit progress(percentOf(progressValue.toDouble()));
+		// A slot of that very signal may have destroyed the job: nothing of it
+		// may be touched, and no further poll is armed, once it is gone.
+		if (self.isNull())
+		{
+			return;
+		}
 	}
 
 	// Re-armed only now that the answer came back, so one request at a time.
