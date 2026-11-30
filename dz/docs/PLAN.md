@@ -1,6 +1,6 @@
 # Plan: DhunZilla's signature features on an LMMS fork
 
-Status: draft for owner review, 2026-11-27. Supersedes the JUCE GUI track (ADR-0007) once the fork is confirmed.
+Status: adopted 2026-11-30 (ADR-0001). Supersedes the JUCE GUI track (old ADR-0007).
 Source of the feature list: `ai-daw-plan.md` §5 (tiers 1–3) and §5b (generation layer).
 
 ## 1. Shape of the system
@@ -103,15 +103,13 @@ mask each other below 200 Hz?"), and for v1 the proposed ops must validate and t
 | **E. Generation** | 4–6 | text → loop, repaint/extend, best-of-N, prompt → editable song | ≤60 s prompt → editable session on the DGX |
 | **F. Assistant + polish** | ongoing | in-app assistant, mix assistant, semantic browser, packaging | public build |
 
-## 7. Decisions needed from the owner
+## 7. Owner decisions (2026-11-30, see docs/adr/0001-lmms-fork-as-base.md)
 
-1. **Fork home and name:** a GitHub fork of LMMS/lmms under your account, branded DhunZilla? (Affects the
-   About box, file associations and update channel.)
-2. **Upstream policy:** send generic fixes (FFTW stall, `<aidata>` hook, command layer) to LMMS, or keep a private
-   fork? Upstreaming cuts rebase cost; it also takes review time.
-3. **Qt5 vs Qt6:** LMMS's Qt6 build is "experimental". Stay on Qt5 (default, what we built) for now?
-4. **openpattern repo:** archive the engine/app and keep the sidecar there, or move the sidecar into the fork repo?
-5. **ADR-0007 (JUCE):** supersede with a new ADR "LMMS fork as base" once 1–4 are answered.
+1. **Fork home and name:** GitHub repository `DhunZilla`; the from-scratch repository is now `DhunZilla-archive`.
+2. **Upstream policy:** nothing goes to LMMS until our features are done and thoroughly tested; then the generic fixes together.
+3. **Qt5 vs Qt6:** Qt5 for now; Qt6 is built and tested at each milestone.
+4. **Sidecar:** moves into this repository; the old engine and app stay in the archive.
+5. **ADR-0007 (JUCE):** superseded by ADR-0001 here.
 
 ## 8. Risks
 
