@@ -72,6 +72,7 @@ set(LMMS_SRCS
 	core/PluginIssue.cpp
 	core/PluginFactory.cpp
 	core/PresetPreviewPlayHandle.cpp
+	core/ProjectDiff.cpp
 	core/ProjectJournal.cpp
 	core/ProjectRenderer.cpp
 	core/ProjectSummary.cpp
