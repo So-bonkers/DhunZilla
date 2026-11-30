@@ -34,6 +34,7 @@
 #include "FileDialog.h"
 #include "GuiApplication.h"
 #include "AutomationEditor.h"
+#include "DetectTempoWindow.h"
 #include "embed.h"
 #include "FontHelper.h"
 #include "PathUtil.h"
@@ -173,6 +174,10 @@ void SampleClipView::constructContextMenu(QMenu* cm)
 	cm->addSeparator();
 
 	StemSplitProgressWindow::addSplitStemsAction(cm, m_clip, this);
+
+	cm->addSeparator();
+
+	DetectTempoWindow::addDetectTempoAction(cm, m_clip, this);
 }
 
 

@@ -16,6 +16,7 @@ set(LMMS_TESTS
 	src/core/ControlCatalogTest.cpp
 	src/core/DetectClipKeyTest.cpp
 	src/core/DetectKeyWindowTest.cpp
+	src/core/DetectTempoWindowTest.cpp
 	src/core/EstimateKeyFromAudioTest.cpp
 	src/core/EstimateKeyTest.cpp
 	src/core/EstimateTempoTest.cpp
