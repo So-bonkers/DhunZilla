@@ -40,6 +40,7 @@
 #include "SampleClip.h"
 #include "SampleThumbnailRenderer.h"
 #include "Song.h"
+#include "StemSplitProgressWindow.h"
 #include "StringPairDrag.h"
 #include "TrackContainerView.h"
 #include "TrackView.h"
@@ -168,6 +169,10 @@ void SampleClipView::constructContextMenu(QMenu* cm)
 			this,
 			SLOT(renameClip()));
 	renameAction->setEnabled(m_clip->sampleLength() != 0);
+
+	cm->addSeparator();
+
+	StemSplitProgressWindow::addSplitStemsAction(cm, m_clip, this);
 }
 
 
