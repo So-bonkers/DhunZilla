@@ -31,6 +31,7 @@ set(LMMS_SRCS
 	core/Engine.cpp
 	core/EnvelopeAndLfoParameters.cpp
 	core/EstimateKey.cpp
+	core/EstimateKeyFromAudio.cpp
 	core/EstimateTempo.cpp
 	core/fft_helpers.cpp
 	core/Mixer.cpp
