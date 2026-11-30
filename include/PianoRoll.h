@@ -33,6 +33,7 @@
 
 #include "Editor.h"
 #include "ComboBoxModel.h"
+#include "EstimateKey.h"
 #include "SerializingObject.h"
 #include "Note.h"
 #include "LmmsTypes.h"
@@ -156,6 +157,15 @@ public:
 	Song::PlayMode desiredPlayModeForAccompany() const;
 
 	int quantization() const;
+
+	// Moves the key and the scale selector of this roll onto a key, which marks
+	// its semitones the way choosing them by hand does. `pitchClass` is any int
+	// and is wrapped into 0..11.
+	void setKeyAndScale( int pitchClass, KeyMode mode );
+	// The same on any two combo box models built like this roll builds its own,
+	// so that this can be used and checked without a piano roll at all.
+	static void setKeyAndScale( ComboBoxModel& keyModel, ComboBoxModel& scaleModel,
+					int pitchClass, KeyMode mode );
 
 protected:
 	enum class QuantizeAction

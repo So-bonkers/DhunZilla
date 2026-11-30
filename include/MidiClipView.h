@@ -25,9 +25,17 @@
 #ifndef LMMS_GUI_MIDI_CLIP_VIEW_H
 #define LMMS_GUI_MIDI_CLIP_VIEW_H
 
+#include <optional>
+
 #include <QStaticText>
+#include <QWidget>
+
 #include "ClipView.h"
+#include "EstimateKey.h"
 #include "embed.h"
+
+class QLabel;
+class QPushButton;
 
 namespace lmms
 {
@@ -36,6 +44,8 @@ class MidiClip;
 
 namespace gui
 {
+
+class PianoRoll;
 
 
 class MidiClipView : public ClipView
@@ -114,6 +124,59 @@ private:
 	bool isResizableBeforeStart() override { return false; }
 	
 	bool destructiveSplitClip(const TimePos pos) override;
+} ;
+
+
+/*!
+	\brief Answers which key a MIDI clip is in and can mark that key in the
+		piano roll.
+	Opens on the "Detect key" item of a clip's right-click menu. It asks
+		detectClipKey() once, in its constructor, and says the answer in three
+		lines - the key, its score and the runner-up - or, when there is no
+		answer, in one line saying so. The "Mark in piano roll" button hands the
+		answer to PianoRoll::setKeyAndScale(), which moves the piano roll's own
+		key and scale selectors onto it; the highlighting is what those
+		selectors already do.
+
+	The window is non-modal, is a window of its own, and is owned by the widget
+	it was given as its parent: closing it only hides it, it never deletes
+	itself, and it can be shown again.
+*/
+class DetectKeyWindow : public QWidget
+{
+	Q_OBJECT
+public:
+	DetectKeyWindow( MidiClip* clip, PianoRoll* roll, QWidget* parent = nullptr );
+
+	QString keyText() const;
+	QString scoreText() const;
+	QString runnerUpText() const;
+	QString messageText() const;
+	bool hasKey() const;
+
+	//! True for a clip whose notes can be asked for a key at all - the same
+	//! emptiness test the clip menu already uses.
+	static bool canDetectKey( MidiClip* clip );
+	//! The piano roll of the running GUI, or null when there is none.
+	static PianoRoll* pianoRoll();
+	//! Adds the "Detect key" item to `menu`; nothing else, and no window yet.
+	static void addDetectKeyAction( QMenu* menu, MidiClip* clip, QWidget* parent );
+	//! Opens the window of `clip` - or nothing at all for a clip that cannot
+	//! be detected. One call, one window.
+	static DetectKeyWindow* detectKey( MidiClip* clip, PianoRoll* roll, QWidget* parent );
+
+public slots:
+	void markInPianoRoll();
+
+private:
+	std::optional<KeyEstimate> m_estimate;
+	PianoRoll* m_pianoRoll;
+
+	QLabel* m_keyLabel;
+	QLabel* m_scoreLabel;
+	QLabel* m_runnerUpLabel;
+	QLabel* m_messageLabel;
+	QPushButton* m_markButton;
 } ;
 
 

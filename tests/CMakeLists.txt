@@ -15,6 +15,7 @@ set(LMMS_TESTS
 	src/core/BandEnergyTest.cpp
 	src/core/ControlCatalogTest.cpp
 	src/core/DetectClipKeyTest.cpp
+	src/core/DetectKeyWindowTest.cpp
 	src/core/EstimateKeyFromAudioTest.cpp
 	src/core/EstimateKeyTest.cpp
 	src/core/EstimateTempoTest.cpp

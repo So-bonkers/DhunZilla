@@ -4972,6 +4972,34 @@ void PianoRoll::keyChanged()
 	markSemiTone(SemiToneMarkerAction::MarkCurrentScale, false);
 }
 
+void PianoRoll::setKeyAndScale( int pitchClass, KeyMode mode )
+{
+	setKeyAndScale( m_keyModel, m_scaleModel, pitchClass, mode );
+}
+
+void PianoRoll::setKeyAndScale( ComboBoxModel& keyModel, ComboBoxModel& scaleModel,
+	int pitchClass, KeyMode mode )
+{
+	// The scale is picked by its exact name, as the chord table spells it. A
+	// list that has no entry named exactly that changes neither model, so a
+	// half-applied selection is impossible; index 0 is a found entry like any
+	// other, only -1 means "not found".
+	const int scaleEntry = scaleModel.findText(
+		mode == KeyMode::Major ? QStringLiteral("Major") : QStringLiteral("Minor") );
+	if ( scaleEntry < 0 )
+	{
+		return;
+	}
+
+	// A real modulo 12, so that a negative pitch class lands on the same note
+	// as a positive one, and one past it in the key list, which starts with
+	// "No key".
+	const int wrappedPitchClass = ((pitchClass % 12) + 12) % 12;
+
+	keyModel.setValue( wrappedPitchClass + 1 );
+	scaleModel.setValue( scaleEntry );
+}
+
 int PianoRoll::quantization() const
 {
 	if( m_quantizeModel.value() == 0 )

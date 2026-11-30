@@ -29,13 +29,17 @@
 #include <algorithm>
 #include <QApplication>
 #include <QInputDialog>
+#include <QLabel>
 #include <QMenu>
 #include <QPainter>
+#include <QPushButton>
+#include <QVBoxLayout>
 #include <set>
 
 #include "AutomationEditor.h"
 #include "ConfigManager.h"
 #include "DeprecationHelper.h"
+#include "DetectClipKey.h"
 #include "GuiApplication.h"
 #include "InstrumentTrackView.h"
 #include "MidiClip.h"
@@ -252,6 +256,10 @@ void MidiClipView::constructContextMenu( QMenu * _cm )
 		_cm->addAction( embed::getIconPixmap( "step_btn_duplicate" ),
 			tr( "Clone Steps" ), m_clip, SLOT(cloneSteps()));
 	}
+
+	_cm->addSeparator();
+
+	DetectKeyWindow::addDetectKeyAction( _cm, m_clip, this );
 }
 
 
@@ -922,6 +930,157 @@ bool MidiClipView::destructiveSplitClip(const TimePos pos)
 	remove();
 	m_clip->getTrack()->restoreJournallingState();
 	return true;
+}
+
+
+
+
+DetectKeyWindow::DetectKeyWindow( MidiClip* clip, PianoRoll* roll, QWidget* parent ) :
+	QWidget( parent, Qt::Window ),
+	m_estimate( detectClipKey( clip ) ),
+	m_pianoRoll( roll ),
+	m_keyLabel( new QLabel( this ) ),
+	m_scoreLabel( new QLabel( this ) ),
+	m_runnerUpLabel( new QLabel( this ) ),
+	m_messageLabel( new QLabel( this ) ),
+	m_markButton( new QPushButton( tr( "Mark in piano roll" ), this ) )
+{
+	setWindowTitle( tr( "Detect key" ) );
+
+	// The clip, its notes, its track and the song were only ever read, right
+	// here, by detectClipKey(): nothing about them changed to get the answer.
+	auto layout = new QVBoxLayout( this );
+
+	layout->addWidget( m_keyLabel );
+	layout->addWidget( m_scoreLabel );
+	layout->addWidget( m_runnerUpLabel );
+	layout->addWidget( m_messageLabel );
+	layout->addWidget( m_markButton );
+
+	connect( m_markButton, &QPushButton::clicked, this, &DetectKeyWindow::markInPianoRoll );
+
+	if ( m_estimate.has_value() )
+	{
+		m_keyLabel->setText( tr( "Key: %1" ).arg( keyDisplayName( *m_estimate ) ) );
+		m_scoreLabel->setText( tr( "Score: %1" ).arg( m_estimate->score, 0, 'f', 3 ) );
+
+		// The runner-up is named the same way as the answer itself: an estimate
+		// with the runner-up in the place of the winner.
+		KeyEstimate runnerUp = *m_estimate;
+		runnerUp.tonic = m_estimate->runnerUpTonic;
+		runnerUp.mode = m_estimate->runnerUpMode;
+		m_runnerUpLabel->setText( tr( "Runner-up: %1 (%2)" )
+			.arg( keyDisplayName( runnerUp ) )
+			.arg( m_estimate->runnerUpScore, 0, 'f', 3 ) );
+	}
+	else
+	{
+		// There is nothing to say but that, so the three answer lines stay empty
+		// and the button that would use an answer is off.
+		m_messageLabel->setText( tr( "No key found." ) );
+		m_markButton->setEnabled( false );
+	}
+}
+
+
+QString DetectKeyWindow::keyText() const
+{
+	return m_keyLabel->text();
+}
+
+
+QString DetectKeyWindow::scoreText() const
+{
+	return m_scoreLabel->text();
+}
+
+
+QString DetectKeyWindow::runnerUpText() const
+{
+	return m_runnerUpLabel->text();
+}
+
+
+QString DetectKeyWindow::messageText() const
+{
+	return m_messageLabel->text();
+}
+
+
+bool DetectKeyWindow::hasKey() const
+{
+	return m_estimate.has_value();
+}
+
+
+bool DetectKeyWindow::canDetectKey( MidiClip* clip )
+{
+	// The clip menu already disables its piano-roll items for a clip that has
+	// no notes to show; whether those notes give an answer at all is the
+	// estimator's business, and the window says so when there is none.
+	return clip != nullptr && !clip->empty();
+}
+
+
+PianoRoll* DetectKeyWindow::pianoRoll()
+{
+	if ( getGUI() == nullptr )
+	{
+		return nullptr;
+	}
+
+	PianoRollWindow* const rollWindow = getGUI()->pianoRoll();
+	if ( rollWindow == nullptr )
+	{
+		return nullptr;
+	}
+
+	return rollWindow->findChild<PianoRoll*>();
+}
+
+
+void DetectKeyWindow::addDetectKeyAction( QMenu* menu, MidiClip* clip, QWidget* parent )
+{
+	if ( menu == nullptr )
+	{
+		return;
+	}
+
+	// The item is there even for a clip it cannot be used on, so that the user
+	// sees it exists, and until it is triggered nothing happens at all: no
+	// detection, no window.
+	QAction* const action = menu->addAction( tr( "Detect key" ) );
+	action->setEnabled( canDetectKey( clip ) );
+	QObject::connect( action, &QAction::triggered, menu,
+		[clip, parent]() { detectKey( clip, pianoRoll(), parent ); } );
+}
+
+
+DetectKeyWindow* DetectKeyWindow::detectKey( MidiClip* clip, PianoRoll* roll, QWidget* parent )
+{
+	if ( !canDetectKey( clip ) )
+	{
+		return nullptr;
+	}
+
+	auto window = new DetectKeyWindow( clip, roll, parent );
+	// Parented to the widget the item was given, and never deleting itself:
+	// closing it only hides it, so it can be shown again.
+	window->show();
+	return window;
+}
+
+
+void DetectKeyWindow::markInPianoRoll()
+{
+	if ( !m_estimate.has_value() || m_pianoRoll == nullptr )
+	{
+		return;
+	}
+
+	// The answer, never the runner-up. What the two selectors do with it -
+	// marking the semitones - is the piano roll's own, already working code.
+	m_pianoRoll->setKeyAndScale( m_estimate->tonic, m_estimate->mode );
 }
 
 
