@@ -360,6 +360,8 @@ private slots:
 	void the_same_buffer_at_two_sample_rates();
 	void a_slow_energy_swell_does_not_win_at_the_fast_range_end();
 	void a_three_two_accent_pattern_keeps_the_beat_period();
+	void the_confidence_of_a_level_measured_only_once_is_halved();
+	void a_level_the_range_sees_coming_back_keeps_its_confidence();
 };
 
 void EstimateTempoTest::click_tracks_from_70_to_180_bpm_are_found_within_half_a_bpm()
@@ -1202,6 +1204,95 @@ void EstimateTempoTest::a_three_two_accent_pattern_keeps_the_beat_period()
 	failures.removeAll(QString());
 	QVERIFY2(failures.isEmpty(),
 		qPrintable("an accent pattern took the beat period:\n" + failures.join('\n')));
+}
+
+void EstimateTempoTest::the_confidence_of_a_level_measured_only_once_is_halved()
+{
+	// A metrical level is a pattern that returns, and the second repetition inside
+	// the searched lag range is the evidence that it returns. Let `P` be the refined
+	// period of the chosen peak, in hops: when `floor(2 * P) > lagMax` the range
+	// correlated that level at exactly one lag, and its single height - however high
+	// - is one observation, so the answer keeps its tempo and carries half the
+	// confidence. The range's own arithmetic decides it, at every tempo slower than
+	// about 120 BPM: at 44100 Hz a 120 BPM period is 86.14 hops, 172.3 halved, and
+	// `floor` 172 is still inside `lagMax` 172, while a 115 BPM period is 89.89 hops
+	// and 179 > 172; at 48000 Hz 120 BPM is confirmed (187.5 -> `floor` 187 of
+	// `lagMax` 187) and 115 BPM is not (194.7 -> 194 > 187). The floor matters at
+	// that boundary: the integer-lag form `2 * round(P) <= lagMax` would refuse the
+	// 120 BPM track at 48000 Hz, where 2 * 94 = 188.
+	//
+	// Nothing about the level itself changes here - the slow answers are still the
+	// right tempo, only less sure of themselves - which is what the corpus needs: a
+	// genuinely slow tempo and a half-speed read of a fast song have the same
+	// correlation signature there and different truths, so the honest statement is
+	// the confidence, not a selection rule.
+	QStringList failures;
+
+	for (const int sampleRate : {rateA, rateB})
+	{
+		for (const double bpm : {71.0, 100.0, 115.0})
+		{
+			const QString what = caseOf("click track measured at one lag", bpm, sampleRate, 1, 0.1, 0.0);
+			const auto buffer = clickTrack(bpm, sampleRate, fixtureSeconds, 1, 0.0, 0.1);
+			const auto result = estimateOf(buffer, sampleRate);
+			failures << bpmError(result, bpm, 0.5, static_cast<f_cnt_t>(buffer.size()), what);
+			if (!result)
+			{
+				continue;
+			}
+			// Half of the height of the peak: the clean versions of these same slow
+			// fixtures are answered at 0.406 to 0.483, the same half weight - still a
+			// reportable answer, no longer one that claims to be more likely right
+			// than wrong.
+			if (!(result->confidence > 0.2 && result->confidence < 0.45))
+			{
+				failures << what + ": confidence " + number(result->confidence)
+					+ ", expected inside (0.2, 0.45) (measured 0.347 to 0.426)";
+			}
+		}
+	}
+
+	failures.removeAll(QString());
+	QVERIFY2(failures.isEmpty(),
+		qPrintable("a level measured at one lag kept its full confidence:\n" + failures.join('\n')));
+}
+
+void EstimateTempoTest::a_level_the_range_sees_coming_back_keeps_its_confidence()
+{
+	// The other side of the same rule: a level whose second repetition the lag range
+	// did measure - `floor(2 * P) <= lagMax` - is confirmed, and its confidence is
+	// exactly the height of its peak, as before. A confirmed answer therefore sits at
+	// a period of at most half the searched range, which for these two rates means
+	// down to about 120 BPM: at 130 BPM the period is 79.5 hops at 44100 Hz and
+	// 86.5 at 48000, so the range correlates both it and its return.
+	QStringList failures;
+
+	for (const int sampleRate : {rateA, rateB})
+	{
+		for (const double bpm : {130.0, 140.0, 150.0})
+		{
+			const QString what = caseOf("click track measured twice", bpm, sampleRate, 1, 0.0, 0.0);
+			const auto buffer = clickTrack(bpm, sampleRate, fixtureSeconds, 1, 0.0);
+			const auto result = estimateOf(buffer, sampleRate);
+			failures << bpmError(result, bpm, 0.5, static_cast<f_cnt_t>(buffer.size()), what);
+			if (!result)
+			{
+				continue;
+			}
+			// The clean click tracks of these tempos peak at 0.83 to 0.97, and the
+			// halving of the test above would put them near 0.45 - above 0.7 says the
+			// confirmed answer kept the whole height of its peak.
+			if (!(result->confidence > 0.7))
+			{
+				failures << what + ": confidence " + number(result->confidence)
+					+ ", expected above 0.7 (measured 0.83 to 0.97)";
+			}
+		}
+	}
+
+	failures.removeAll(QString());
+	QVERIFY2(failures.isEmpty(),
+		qPrintable("a confirmed level lost confidence:\n" + failures.join('\n')));
 }
 
 QTEST_GUILESS_MAIN(EstimateTempoTest)

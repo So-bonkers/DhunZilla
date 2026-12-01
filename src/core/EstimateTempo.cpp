@@ -326,6 +326,28 @@ std::optional<TempoEstimate> estimateTempo(const SampleFrame* buffer,
 	// there because rounding can land a hair above it.
 	estimate.confidence = std::min(1.0, correlation[peak]);
 
+	// A metrical level is a pattern that returns, and the second repetition inside
+	// the searched window is the evidence that it returns. `lag` is the refined
+	// period of the chosen peak in hops - the same value the tempo above is computed
+	// from - so `2 * lag` is the hop the level comes back at. When that lies beyond
+	// `maxLag` the range correlated this level at exactly one lag: its single height
+	// can still be the best the range has, because every level below ~120 BPM looks
+	// like that from both sides - a song's genuinely slow tempo and a half-speed
+	// read of a fast one are indistinguishable here, and WP-1037 measured how high
+	// one such unconfirmed observation can stand (0.53, then 0.47 for the same song
+	// on another render) - but nothing in the window shows it repeating, so it is one
+	// observation and carries half the weight, the same half the octave band already
+	// uses for levels that have to compete from below. `confidence` is the "more
+	// likely right than wrong" number, and a single observation may not claim it. The
+	// floor is what puts a period sitting off the hop grid on the right side: at
+	// 48000 Hz the 120 BPM period is 93.75 hops, its repetition at 187.5 lies between
+	// the last two measured hops, and the correlation at hop 187 (0.765 on the clean
+	// 120 BPM click track) is that second observation.
+	if (std::floor(2.0 * lag) > static_cast<double>(maxLag))
+	{
+		estimate.confidence *= 0.5;
+	}
+
 	return estimate;
 }
 
