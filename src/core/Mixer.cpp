@@ -261,6 +261,12 @@ Mixer::~Mixer()
 
 int Mixer::createChannel()
 {
+	// channel creation is performed between mixer rounds: the push_back() below can
+	// reallocate m_mixerChannels, whose contents the audio thread reads during a
+	// period. Hold the engine's change lock over the whole set-up - it is recursive,
+	// so the guards of clearChannel()/createRoute()/deleteChannelSend() just nest.
+	const auto changeGuard = Engine::audioEngine()->requestChangesGuard();
+
 	const int index = m_mixerChannels.size();
 	// create new channel
 	m_mixerChannels.push_back( new MixerChannel( index, this ) );
