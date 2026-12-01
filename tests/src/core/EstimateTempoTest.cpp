@@ -217,6 +217,53 @@ void addChannelBias(std::vector<SampleFrame>& buffer, double bias)
 	}
 }
 
+/**
+	\brief `amplitude * (0.5 + 0.5 * sin(2 * pi * frame / sampleRate /
+	`periodSeconds`))` added to both channels at every frame.
+
+	`periodSeconds` is far slower than any tempo of the search range, so this is
+	the loud/quiet shape of a song rather than a beat: an energy swell the tempo
+	search has to look through.
+*/
+void addSlowSwell(std::vector<SampleFrame>& buffer, double amplitude, double periodSeconds,
+	int sampleRate)
+{
+	for (std::size_t frame = 0; frame < buffer.size(); ++frame)
+	{
+		const double phase = 2.0 * std::numbers::pi * static_cast<double>(frame)
+			/ (static_cast<double>(sampleRate) * periodSeconds);
+		const sample_t value = static_cast<sample_t>(
+			amplitude * (0.5 + 0.5 * std::sin(phase)));
+		buffer[frame][0] += value;
+		buffer[frame][1] += value;
+	}
+}
+
+/**
+	\brief One extra 1-frame impulse of `amplitude` at every
+	`(index * 3 / 2 + 0.25)` beats of a `bpm` click grid, index = 0, 1, 2, ...
+
+	The accents repeat over three beats of the grid in two of their own, so they
+	put a metrical level of their own into the correlation - shorter than the beat
+	period, and a fourth of it away - while the beat keeps its own comb.
+*/
+void addBeatAccents(std::vector<SampleFrame>& buffer, double bpm, int sampleRate,
+	double amplitude)
+{
+	const double secondsPerBeat = 60.0 / bpm;
+	for (long long index = 0;; ++index)
+	{
+		const auto frame = static_cast<std::size_t>(std::llround(
+			(static_cast<double>(index) * 1.5 + 0.25) * secondsPerBeat
+			* static_cast<double>(sampleRate)));
+		if (frame >= buffer.size())
+		{
+			break;
+		}
+		buffer[frame] += SampleFrame(static_cast<sample_t>(amplitude));
+	}
+}
+
 std::optional<TempoEstimate> estimateOf(const std::vector<SampleFrame>& buffer, int sampleRate)
 {
 	return lmms::estimateTempo(buffer.data(), static_cast<f_cnt_t>(buffer.size()), sampleRate);
@@ -311,6 +358,8 @@ private slots:
 	void the_first_beat_holds_on_a_long_buffer();
 	void a_dc_bias_changes_the_answer_nothing();
 	void the_same_buffer_at_two_sample_rates();
+	void a_slow_energy_swell_does_not_win_at_the_fast_range_end();
+	void a_three_two_accent_pattern_keeps_the_beat_period();
 };
 
 void EstimateTempoTest::click_tracks_from_70_to_180_bpm_are_found_within_half_a_bpm()
@@ -1070,6 +1119,89 @@ void EstimateTempoTest::the_same_buffer_at_two_sample_rates()
 
 	failures.removeAll(QString());
 	QVERIFY2(failures.isEmpty(), qPrintable("sample rate failures:\n" + failures.join('\n')));
+}
+
+void EstimateTempoTest::a_slow_energy_swell_does_not_win_at_the_fast_range_end()
+{
+	// The correlation of a real mix falls off from the first hop of the range: the
+	// macro envelope - long notes, sustained pads, the loud/quiet shape of a song -
+	// makes neighbouring envelope windows look alike, and that similarity decays as
+	// the lag grows. The peak test at the fast range end compared only to the right,
+	// so the last point of that falling slope counted as a local maximum, reached the
+	// octave band on its own way down from the top of the slope, and won as the
+	// shortest lag: the answer was then exactly `lagMin`'s own tempo, 198.768 BPM at
+	// 44100 Hz - which is how a 140 BPM song came out at 198.768. A swell slower than
+	// any tempo of the range reproduces that slope on generated audio, and now the
+	// correlation computed one hop below the range has to be exceeded there.
+	QStringList failures;
+
+	for (const int sampleRate : {rateA, rateB})
+	{
+		for (const double bpm : {140.0, 160.0})
+		{
+			const QString what = caseOf("clicks under a slow swell", bpm, sampleRate, 1, 0.0, 0.0);
+			auto buffer = clickTrack(bpm, sampleRate, fixtureSeconds, 1, 0.0);
+			addSlowSwell(buffer, 0.4, 3.2, sampleRate);
+			const auto result = estimateOf(buffer, sampleRate);
+			// Measured here: 139.880 and 159.953 at 44100 Hz, 140.183 and 160.280 at
+			// 48000 Hz; before, 198.768 and 197.368 at the two rates alike.
+			failures << bpmError(result, bpm, 1.0, static_cast<f_cnt_t>(buffer.size()), what);
+			if (!result)
+			{
+				continue;
+			}
+			if (!(result->confidence > 0.4))
+			{
+				failures << what + ": confidence " + number(result->confidence)
+					+ ", expected above 0.4 (measured 0.487 and 0.578 at 44100 Hz, "
+					+ "0.480 and 0.591 at 48000 Hz)";
+			}
+		}
+	}
+
+	failures.removeAll(QString());
+	QVERIFY2(failures.isEmpty(),
+		qPrintable("a slow swell answered at the fast range end:\n" + failures.join('\n')));
+}
+
+void EstimateTempoTest::a_three_two_accent_pattern_keeps_the_beat_period()
+{
+	// Accents over a three-two pattern put a metrical level of their own into the
+	// correlation, shorter than the beat period and a fourth of it away. That level
+	// can hold the higher single value while the beat is supported by its whole comb
+	// instead, and choosing the competitor on one correlation value per candidate
+	// then reads the beat a fourth above itself - 172.987 for 130 BPM, 186.199 for
+	// 140 - the same read that made a 125 BPM song come out at 166.172 and a 130 BPM
+	// one at 187.006. Scored over its whole multiples, the beat period wins.
+	QStringList failures;
+
+	for (const int sampleRate : {rateA, rateB})
+	{
+		for (const double bpm : {130.0, 140.0})
+		{
+			const QString what = caseOf("clicks with three-two accents", bpm, sampleRate, 1, 0.0, 0.0);
+			auto buffer = clickTrack(bpm, sampleRate, 12.0, 1, 0.0);
+			addBeatAccents(buffer, bpm, sampleRate, 1.0);
+			const auto result = estimateOf(buffer, sampleRate);
+			// Measured here: 129.977 and 139.832 at 44100 Hz, 129.915 and 140.137 at
+			// 48000 Hz; before, 172.987, 173.155, 186.199 and 187.172.
+			failures << bpmError(result, bpm, 0.5, static_cast<f_cnt_t>(buffer.size()), what);
+			if (!result)
+			{
+				continue;
+			}
+			if (!(result->confidence > 0.4))
+			{
+				failures << what + ": confidence " + number(result->confidence)
+					+ ", expected above 0.4 (measured 0.452 and 0.527 at 44100 Hz, "
+					+ "0.463 and 0.485 at 48000 Hz)";
+			}
+		}
+	}
+
+	failures.removeAll(QString());
+	QVERIFY2(failures.isEmpty(),
+		qPrintable("an accent pattern took the beat period:\n" + failures.join('\n')));
 }
 
 QTEST_GUILESS_MAIN(EstimateTempoTest)
