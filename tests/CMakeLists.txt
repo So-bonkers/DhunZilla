@@ -24,6 +24,7 @@ set(LMMS_TESTS
 	src/core/MathTest.cpp
 	src/core/MidiFileReaderTest.cpp
 	src/core/MixerCreateChannelTest.cpp
+	src/core/NoteImportTest.cpp
 	src/core/ProjectDiffTest.cpp
 	src/core/ProjectSummaryTest.cpp
 	src/core/ProjectVersionTest.cpp
@@ -47,6 +48,11 @@ foreach(LMMS_TEST_SRC IN LISTS LMMS_TESTS)
 
 	add_executable(${LMMS_TEST_NAME} ${LMMS_TEST_SRC})
 	add_test(NAME ${LMMS_TEST_NAME} COMMAND ${LMMS_TEST_NAME})
+
+	# A plugin resolves its lmms symbols in the executable it is loaded into,
+	# so a test that loads a plugin needs the same symbol export the lmms
+	# executable has (src/CMakeLists.txt gives it exactly this).
+	set_target_properties(${LMMS_TEST_NAME} PROPERTIES ENABLE_EXPORTS ON)
 
 	# TODO CMake 3.12: Propagate usage requirements by linking to lmmsobjs
 	target_include_directories(${LMMS_TEST_NAME} PRIVATE $<TARGET_PROPERTY:lmmsobjs,INCLUDE_DIRECTORIES>)

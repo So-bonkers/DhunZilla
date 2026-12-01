@@ -59,6 +59,7 @@ set(LMMS_SRCS
 	core/Model.cpp
 	core/ModelVisitor.cpp
 	core/Note.cpp
+	core/NoteImport.cpp
 	core/NotePlayHandle.cpp
 	core/Oscillator.cpp
 	core/PathUtil.cpp
