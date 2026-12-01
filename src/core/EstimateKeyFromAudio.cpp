@@ -28,6 +28,7 @@
 #include <fftw3.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <numbers>
 #include <vector>
@@ -163,9 +164,13 @@ auto estimateKeyFromAudio(const SampleFrame* buffer, f_cnt_t frames, int sampleR
 
 		fftwf_execute(plan);
 
-		// The squared magnitude of every used bin, in double, added to that
-		// bin's pitch class - reported as measured, so it grows with the
-		// square of the buffer's amplitude and linearly with the windows.
+		// The magnitude of every used bin of this one window, in double,
+		// summed per pitch class and, separately, over all used bins of the
+		// window: that second sum is the window's own total. Bins outside the
+		// analysed range count towards neither, so a strong rumble below 55 Hz
+		// cannot dilute the shares.
+		auto windowWeight = std::array<double, 12>{};
+		auto windowTotal = 0.0;
 		for (int bin = 0; bin < binCount; ++bin)
 		{
 			const int pitchClass = classOfBin[bin];
@@ -176,7 +181,27 @@ auto estimateKeyFromAudio(const SampleFrame* buffer, f_cnt_t frames, int sampleR
 
 			const auto re = static_cast<double>(spectrum[bin][0]);
 			const auto im = static_cast<double>(spectrum[bin][1]);
-			analysis.pitchClassWeight[pitchClass] += re * re + im * im;
+			const auto magnitude = std::sqrt(re * re + im * im);
+			windowWeight[pitchClass] += magnitude;
+			windowTotal += magnitude;
+		}
+
+		// The normalisation is per window: a window that heard something adds
+		// twelve shares adding up to 1.0, so every such window counts exactly
+		// once and the unit of pitchClassWeight is windows. Scaling the buffer
+		// scales the magnitudes and the total of every window alike, and the
+		// factor cancels. Only a window whose total is exactly 0 heard nothing
+		// and adds nothing; there is no threshold and no epsilon, so a window
+		// of a 2^-60 tone is a whole window like a window of a 0.5 tone.
+		if (windowTotal <= 0.0)
+		{
+			continue;
+		}
+
+		for (int pitchClass = 0; pitchClass < 12; ++pitchClass)
+		{
+			analysis.pitchClassWeight[pitchClass]
+				+= windowWeight[pitchClass] / windowTotal;
 		}
 	}
 

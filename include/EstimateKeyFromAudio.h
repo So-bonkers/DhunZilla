@@ -58,14 +58,22 @@ struct ChromaAnalysis
 	4096-frame hop; only windows lying completely inside the buffer count, so
 	their number is (frames - 8192) / 4096 + 1. Each window is multiplied by a
 	periodic Hann window and transformed with an FFTW single-precision real
-	transform; every bin k with 55.0 <= k * sampleRate / 8192 <= 1046.5 Hz
-	contributes its squared magnitude |X[k]|^2 to the pitch class of its nearest
-	equal-tempered semitone, note = round(69 + 12 * log2(f_k / 440.0)) with
-	A4 = 440 Hz, and those contributions add up over all windows into
-	`pitchClassWeight`. The twelve `notes` carry key 0..11 in order with
-	length = round(pitchClassWeight[pc] * 1000000 / heaviestWeight), and the
-	key is exactly estimateKey(notes) - winner, runner-up and all - with
-	nothing added on top.
+	transform. Every bin k with 55.0 <= k * sampleRate / 8192 <= 1046.5 Hz
+	belongs to the pitch class of its nearest equal-tempered semitone,
+	note = round(69 + 12 * log2(f_k / 440.0)) with A4 = 440 Hz. Within one
+	window, the magnitude |X[k]| of its bins of a pitch class are added up, and
+	the twelve such sums are added up into that window's own total - over its
+	used bins and nothing else. A window whose total is above 0 - the only
+	other windows that are skipped are the ones that heard nothing at all,
+	whose total is exactly 0 - contributes its twelve sums divided by that
+	total, twelve shares adding up to 1.0, to `pitchClassWeight`; the
+	normalisation is per window, never over the whole buffer and never at the
+	end, so loudness never decides the answer: every window that heard
+	something counts exactly once, whatever its amplitude, and the unit of
+	`pitchClassWeight` is windows, not power. The twelve `notes` carry key 0..11
+	in order with length = round(pitchClassWeight[pc] * 1000000 /
+	heaviestWeight), and the key is exactly estimateKey(notes) - winner,
+	runner-up and all - with nothing added on top.
 
 	\param buffer Holds `frames` stereo frames and is only read, never modified.
 	\param frames Number of frames in `buffer`; fewer than one analysis window
