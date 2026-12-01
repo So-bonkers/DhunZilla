@@ -39,10 +39,11 @@ constexpr int candidates = 2 * pitchClasses;
 // candidate order below and not by floating-point noise.
 constexpr double scoreTolerance = 1e-9;
 
-// The Krumhansl-Kessler key profiles. Index 0 is the tonic, index 1 the semitone
-// above it, up to index 11.
+// The published Krumhansl-Kessler key profiles: Krumhansl & Kessler (1982), the
+// major one as Table 4.1 of Krumhansl, "Cognitive Foundations of Musical Pitch"
+// (1990). Index 0 is the tonic, index 1 the semitone above it, up to index 11.
 constexpr std::array<double, pitchClasses> majorProfile = {
-	6.35, 2.23, 2.68, 3.52, 2.33, 4.38, 1.76, 6.35, 2.53, 2.68, 2.52, 3.66
+	6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88
 };
 constexpr std::array<double, pitchClasses> minorProfile = {
 	6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17

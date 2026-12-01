@@ -322,7 +322,7 @@ private slots:
 
 		QCOMPARE(window->keyText(), QStringLiteral("Key: A minor"));
 		QCOMPARE(window->scoreText(), QStringLiteral("Score: 0.889"));
-		QCOMPARE(window->runnerUpText(), QStringLiteral("Runner-up: A major (0.778)"));
+		QCOMPARE(window->runnerUpText(), QStringLiteral("Runner-up: C major (0.601)"));
 		QCOMPARE(window->messageText(), QString());
 		QCOMPARE(window->hasKey(), true);
 

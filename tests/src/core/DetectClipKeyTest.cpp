@@ -184,9 +184,12 @@ private slots:
 		// then key descending - so this is not the order the notes were added in.
 		QCOMPARE(describeClip(&fixture.clip), QStringLiteral("64,8|67,192|60,96"));
 
-		// Every length stays attached to its own key.
+		// Every length stays attached to its own key. With the published major
+		// profile the answer here is an exact tie - 96 ticks of C, 8 of E and 192 of
+		// G score the C major and the G major candidate identically - and the earlier
+		// candidate of the two is the one reported.
 		QCOMPARE(describe(detectClipKey(&fixture.clip)),
-			QStringLiteral("0 major 0.828806133, runner-up 7 major 0.644167473"));
+			QStringLiteral("0 major 0.707696865, runner-up 7 major 0.707696865"));
 	}
 
 	void step_notes_never_count()
@@ -203,8 +206,8 @@ private slots:
 		QCOMPARE(describe(detectClipKey(&beat.clip)), QStringLiteral("<no key>"));
 
 		// The same steps added to a melody clip do not change its answer: 20 steps
-		// at key 69 would carry 240 ticks of weight onto pitch class 9 and make it
-		// A minor if they counted.
+		// at key 69 would carry 240 ticks of weight onto pitch class 9 and move this
+		// score down to 0.835609580 if they counted.
 		ClipFixture melody(Engine::getSong());
 		addNote(&melody.clip, 60, 192, 0);
 		addNote(&melody.clip, 64, 192, 192);
@@ -213,7 +216,7 @@ private slots:
 		addNote(&melody.clip, 67, 96, 960);
 		const QString before = describe(detectClipKey(&melody.clip));
 		QCOMPARE(before,
-			QStringLiteral("0 major 0.738334300, runner-up 4 minor 0.677542026"));
+			QStringLiteral("0 major 0.868811904, runner-up 4 minor 0.677542026"));
 
 		for (int step = 0; step < 20; ++step)
 		{
@@ -236,9 +239,7 @@ private slots:
 		}
 		addTriad(&shortTriad.clip, 12);
 		QCOMPARE(describe(detectClipKey(&shortTriad.clip)),
-			QStringLiteral("11 minor 0.670726390, runner-up 4 major 0.636028688"));
-		// Counting notes instead of weighing them would answer tonic 4 major here.
-		QVERIFY(!describe(detectClipKey(&shortTriad.clip)).startsWith(QStringLiteral("4 major")));
+			QStringLiteral("11 minor 0.670726390, runner-up 11 major 0.669656971"));
 
 		// The same clip with the triad at 240 ticks instead answers A minor.
 		ClipFixture longTriad(Engine::getSong());
@@ -248,20 +249,23 @@ private slots:
 		}
 		addTriad(&longTriad.clip, 240);
 		QCOMPARE(describe(detectClipKey(&longTriad.clip)),
-			QStringLiteral("9 minor 0.787234447, runner-up 4 major 0.711224834"));
+			QStringLiteral("9 minor 0.787234447, runner-up 4 minor 0.574482169"));
+		// Counting the notes instead of weighing their lengths would answer B minor
+		// for this clip - five notes of 48 ticks are 5 of 48, not 240 ticks.
+		QVERIFY(!describe(detectClipKey(&longTriad.clip)).startsWith(QStringLiteral("11 minor")));
 
 		// Multiplying every length by the same factor changes nothing.
 		ClipFixture doubled(Engine::getSong());
 		addTriad(&doubled.clip, 384);
 		QCOMPARE(describe(detectClipKey(&doubled.clip)),
-			QStringLiteral("9 minor 0.888553105, runner-up 9 major 0.777647146"));
+			QStringLiteral("9 minor 0.888553105, runner-up 0 major 0.600674041"));
 
 		// One 192-tick A weighs exactly what 16 notes of 12 ticks in the same pitch
 		// class weigh.
 		ClipFixture singleA(Engine::getSong());
 		addTriad(&singleA.clip, 192);
 		QCOMPARE(describe(detectClipKey(&singleA.clip)),
-			QStringLiteral("9 minor 0.888553105, runner-up 9 major 0.777647146"));
+			QStringLiteral("9 minor 0.888553105, runner-up 0 major 0.600674041"));
 
 		ClipFixture splitA(Engine::getSong());
 		for (int i = 0; i < 16; ++i)
@@ -289,7 +293,7 @@ private slots:
 		QCOMPARE(describeClip(&unclamped.clip),
 			QStringLiteral("69,192|72,192|76,192|128,400"));
 		QCOMPARE(describe(detectClipKey(&unclamped.clip)),
-			QStringLiteral("9 major 0.555797993, runner-up 1 major 0.478117647"));
+			QStringLiteral("9 minor 0.461947097, runner-up 8 major 0.454215676"));
 
 		// The same clip with that key clamped into 0..NumKeys - 1 moves 400 ticks of
 		// weight from pitch class 8 to pitch class 7 and answers something else
@@ -300,7 +304,7 @@ private slots:
 		QCOMPARE(describeClip(&clamped.clip),
 			QStringLiteral("69,192|72,192|76,192|127,400"));
 		QCOMPARE(describe(detectClipKey(&clamped.clip)),
-			QStringLiteral("4 minor 0.679701580, runner-up 0 major 0.619614506"));
+			QStringLiteral("0 major 0.752580205, runner-up 4 minor 0.679701580"));
 	}
 
 	void zero_and_negative_lengths_are_handed_over()
@@ -313,7 +317,7 @@ private slots:
 			QStringLiteral("69,192|72,192|76,192|76,-800|61,0"));
 		// estimateKey() skips those two while accumulating, so the answer stands.
 		QCOMPARE(describe(detectClipKey(&fixture.clip)),
-			QStringLiteral("9 minor 0.888553105, runner-up 9 major 0.777647146"));
+			QStringLiteral("9 minor 0.888553105, runner-up 0 major 0.600674041"));
 
 		// A clip of nothing but notes without a length gives no key at all.
 		ClipFixture empty(Engine::getSong());
@@ -342,11 +346,12 @@ private slots:
 		QCOMPARE(int(e->getPanning()), int(PanningRight));
 
 		// A silent, a selected, a panned-away and a detuned note all count, and the
-		// silent one carries weight: leaving it out would answer A major.
+		// silent one carries weight: leaving it out would still answer A minor, but at
+		// 0.830893559 instead of 0.888553105.
 		const QStringList before = snapshot(fixture.clip);
 		QCOMPARE(describeClip(&fixture.clip), QStringLiteral("69,192|72,192|76,192"));
 		QCOMPARE(describe(detectClipKey(&fixture.clip)),
-			QStringLiteral("9 minor 0.888553105, runner-up 9 major 0.777647146"));
+			QStringLiteral("9 minor 0.888553105, runner-up 0 major 0.600674041"));
 		QCOMPARE(keyDisplayName(*detectClipKey(&fixture.clip)), QStringLiteral("A minor"));
 
 		// The state of the notes - the selection in particular - is left as it was.
@@ -377,7 +382,7 @@ private slots:
 		// the weight of the others, does have an answer.
 		addNote(&chromatic.clip, 72, 192, 72 * 192);
 		QCOMPARE(describe(detectClipKey(&chromatic.clip)),
-			QStringLiteral("0 minor 0.684191175, runner-up 0 major 0.598544911"));
+			QStringLiteral("0 major 0.684472695, runner-up 0 minor 0.684191175"));
 	}
 
 	void detect_clip_key_is_the_estimator_on_the_mapping()
@@ -417,7 +422,7 @@ private slots:
 		ClipFixture fixture(Engine::getSong());
 		addTriad(&fixture.clip, 192);
 		const QString answer = describe(detectClipKey(&fixture.clip));
-		QCOMPARE(answer, QStringLiteral("9 minor 0.888553105, runner-up 9 major 0.777647146"));
+		QCOMPARE(answer, QStringLiteral("9 minor 0.888553105, runner-up 0 major 0.600674041"));
 
 		fixture.clip.setMuted(true);
 		fixture.clip.setSolo(true);

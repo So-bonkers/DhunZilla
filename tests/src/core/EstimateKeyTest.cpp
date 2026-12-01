@@ -218,34 +218,34 @@ void EstimateKeyTest::major_and_minor_progressions_get_their_key()
 	// C major - F major - G major - C major, every note of every triad 8 ticks.
 	const std::vector<KeyedNote> CFGC = progression({{60, KeyMode::Major}, {65, KeyMode::Major},
 		{67, KeyMode::Major}, {72, KeyMode::Major}});
-	checkKey(lmms::estimateKey(CFGC), 0, KeyMode::Major, 0.791843, "C-F-G-C");
-	checkRunnerUp(lmms::estimateKey(CFGC), 4, KeyMode::Minor, 0.703409, "C-F-G-C");
+	checkKey(lmms::estimateKey(CFGC), 0, KeyMode::Major, 0.958946, "C-F-G-C");
+	checkRunnerUp(lmms::estimateKey(CFGC), 7, KeyMode::Major, 0.744557, "C-F-G-C");
 
 	// A minor - D minor - E minor - A minor.
 	const std::vector<KeyedNote> minorRun = progression({{69, KeyMode::Minor}, {62, KeyMode::Minor},
 		{64, KeyMode::Minor}, {57, KeyMode::Minor}});
 	checkKey(lmms::estimateKey(minorRun), 9, KeyMode::Minor, 0.925855, "A-D-E-A minor");
-	checkRunnerUp(lmms::estimateKey(minorRun), 9, KeyMode::Major, 0.848739, "A-D-E-A minor");
+	checkRunnerUp(lmms::estimateKey(minorRun), 0, KeyMode::Major, 0.651717, "A-D-E-A minor");
 
 	// ii-V-i in C: D minor, G major, C major.
 	const std::vector<KeyedNote> iiViI = progression({{62, KeyMode::Minor}, {67, KeyMode::Major},
 		{60, KeyMode::Major}});
-	checkKey(lmms::estimateKey(iiViI), 7, KeyMode::Major, 0.722440, "ii-V-i in C");
-	checkRunnerUp(lmms::estimateKey(iiViI), 2, KeyMode::Major, 0.661505, "ii-V-i in C");
+	checkKey(lmms::estimateKey(iiViI), 7, KeyMode::Major, 0.881014, "ii-V-i in C");
+	checkRunnerUp(lmms::estimateKey(iiViI), 0, KeyMode::Major, 0.672587, "ii-V-i in C");
 
 	// The same four chords with the C major triad twice.
 	const std::vector<KeyedNote> iiViIiTwice = progression({{62, KeyMode::Minor},
 		{67, KeyMode::Major}, {60, KeyMode::Major}, {60, KeyMode::Major}});
-	checkKey(lmms::estimateKey(iiViIiTwice), 4, KeyMode::Minor, 0.713591, "ii-V-i with C twice");
-	checkRunnerUp(lmms::estimateKey(iiViIiTwice), 7, KeyMode::Major, 0.699679,
+	checkKey(lmms::estimateKey(iiViIiTwice), 7, KeyMode::Major, 0.876784, "ii-V-i with C twice");
+	checkRunnerUp(lmms::estimateKey(iiViIiTwice), 0, KeyMode::Major, 0.846437,
 		"ii-V-i with C twice");
 
 	// G major - C major - D major - G major: the same notes as C-F-G-C, transposed,
 	// so the same two scores, rotated.
 	const std::vector<KeyedNote> GCDC = progression({{55, KeyMode::Major}, {60, KeyMode::Major},
 		{62, KeyMode::Major}, {55, KeyMode::Major}});
-	checkKey(lmms::estimateKey(GCDC), 7, KeyMode::Major, 0.791843, "G-C-D-G");
-	checkRunnerUp(lmms::estimateKey(GCDC), 11, KeyMode::Minor, 0.703409, "G-C-D-G");
+	checkKey(lmms::estimateKey(GCDC), 7, KeyMode::Major, 0.958946, "G-C-D-G");
+	checkRunnerUp(lmms::estimateKey(GCDC), 2, KeyMode::Major, 0.744557, "G-C-D-G");
 	const std::optional<KeyEstimate> cfgc = lmms::estimateKey(CFGC);
 	const std::optional<KeyEstimate> gcdc = lmms::estimateKey(GCDC);
 	QVERIFY2(near(gcdc->score - cfgc->score, 0.0, shiftTolerance), "G-C-D-G does not score like C-F-G-C");
@@ -254,21 +254,23 @@ void EstimateKeyTest::major_and_minor_progressions_get_their_key()
 	const std::vector<KeyedNote> minorTurn = progression({{62, KeyMode::Minor}, {55, KeyMode::Minor},
 		{58, KeyMode::Major}, {53, KeyMode::Major}});
 	checkKey(lmms::estimateKey(minorTurn), 2, KeyMode::Minor, 0.934168, "D-G-Bb-F");
-	checkRunnerUp(lmms::estimateKey(minorTurn), 2, KeyMode::Major, 0.648419, "D-G-Bb-F");
+	checkRunnerUp(lmms::estimateKey(minorTurn), 5, KeyMode::Major, 0.791313, "D-G-Bb-F");
 }
 
 void EstimateKeyTest::scales_and_melodies_get_their_key()
 {
 	const std::vector<KeyedNote> cMajorScale = {note(60), note(62), note(64), note(65), note(67),
 		note(69), note(71), note(72)};
-	checkKey(lmms::estimateKey(cMajorScale), 9, KeyMode::Minor, 0.756305, "C major scale");
-	checkRunnerUp(lmms::estimateKey(cMajorScale), 0, KeyMode::Major, 0.673852, "C major scale");
+	checkKey(lmms::estimateKey(cMajorScale), 0, KeyMode::Major, 0.901352, "C major scale");
+	checkRunnerUp(lmms::estimateKey(cMajorScale), 9, KeyMode::Minor, 0.756305, "C major scale");
 
-	// One C of 32 ticks on top of the scale gives the hierarchy the scale itself
-	// does not carry, and the answer turns major.
+	// One C of 32 ticks on top of the scale: with the published profile the bare
+	// scale is already C major, so the extra C of 32 changes the score - 0.834086
+	// against the scale's own 0.901352 - and leaves the runner-up as the A minor the
+	// old profile used to answer the scale with.
 	std::vector<KeyedNote> weightedScale = cMajorScale;
 	weightedScale.push_back(note(60, 32));
-	checkKey(lmms::estimateKey(weightedScale), 0, KeyMode::Major, 0.684277, "C major scale + C of 32");
+	checkKey(lmms::estimateKey(weightedScale), 0, KeyMode::Major, 0.834086, "C major scale + C of 32");
 	checkRunnerUp(lmms::estimateKey(weightedScale), 0, KeyMode::Minor, 0.626547,
 		"C major scale + C of 32");
 
@@ -279,8 +281,8 @@ void EstimateKeyTest::scales_and_melodies_get_their_key()
 		note(60)};
 	const std::vector<KeyedNote> evenMelody = {note(60), note(64), note(67), note(65), note(62),
 		note(60)};
-	checkKey(lmms::estimateKey(longMelody), 0, KeyMode::Major, 0.693430, "melody, first note 32");
-	checkKey(lmms::estimateKey(evenMelody), 0, KeyMode::Major, 0.693947, "melody, equal lengths");
+	checkKey(lmms::estimateKey(longMelody), 0, KeyMode::Major, 0.850176, "melody, first note 32");
+	checkKey(lmms::estimateKey(evenMelody), 0, KeyMode::Major, 0.914226, "melody, equal lengths");
 	QVERIFY2(lmms::estimateKey(longMelody)->score != lmms::estimateKey(evenMelody)->score,
 		"the lengths did not change the score");
 }
@@ -368,16 +370,16 @@ void EstimateKeyTest::pitch_classes_wrap_over_octaves_and_negative_keys()
 		note(24)});
 	const std::optional<KeyEstimate> single = lmms::estimateKey({note(0)});
 	checkSameExactly(spread, single, "keys 12 apart are one pitch class");
-	checkKey(spread, 0, KeyMode::Minor, 0.684191, "keys -12, 0, 12, 24");
-	checkRunnerUp(spread, 0, KeyMode::Major, 0.598545, "keys -12, 0, 12, 24");
+	checkKey(spread, 0, KeyMode::Major, 0.684473, "keys -12, 0, 12, 24");
+	checkRunnerUp(spread, 0, KeyMode::Minor, 0.684191, "keys -12, 0, 12, 24");
 
 	// A negative key number wraps the same way a positive one does: -1 is B, like
 	// 71, and not pitch class -1.
 	checkSameExactly(lmms::estimateKey({note(-1)}), lmms::estimateKey({note(71)}), "key -1 vs key 71");
 	checkSameExactly(lmms::estimateKey({note(-13)}), lmms::estimateKey({note(71)}), "key -13 vs key 71");
 	const std::optional<KeyEstimate> b = lmms::estimateKey({note(-1)});
-	checkKey(b, 11, KeyMode::Minor, 0.684191, "key -1");
-	checkRunnerUp(b, 4, KeyMode::Major, 0.598545, "key -1");
+	checkKey(b, 11, KeyMode::Major, 0.684473, "key -1");
+	checkRunnerUp(b, 11, KeyMode::Minor, 0.684191, "key -1");
 }
 
 void EstimateKeyTest::empty_input_and_an_all_equal_histogram_give_no_result()
@@ -404,56 +406,62 @@ void EstimateKeyTest::empty_input_and_an_all_equal_histogram_give_no_result()
 	// One extra note in a single pitch class breaks the tie and gives an answer.
 	std::vector<KeyedNote> oneExtra = chromatic();
 	oneExtra.push_back(note(60));
-	checkKey(lmms::estimateKey(oneExtra), 0, KeyMode::Minor, 0.684191, "chromatic + one C");
-	checkRunnerUp(lmms::estimateKey(oneExtra), 0, KeyMode::Major, 0.598545, "chromatic + one C");
+	checkKey(lmms::estimateKey(oneExtra), 0, KeyMode::Major, 0.684473, "chromatic + one C");
+	checkRunnerUp(lmms::estimateKey(oneExtra), 0, KeyMode::Minor, 0.684191, "chromatic + one C");
 }
 
 void EstimateKeyTest::ties_resolve_by_the_candidate_order()
 {
-	// A single pitch class: the majors of two tonics a fifth apart score exactly the
-	// same (the major profile's 6.35 sits at the tonic and at the fifth), so the
-	// earlier candidate of the pair has to be the one reported.
+	// A single pitch class: the published major profile has its 6.35 at the tonic and
+	// nowhere else, so the major of the note's own tonic is the answer a lone note
+	// gets and its minor the runner-up - 2.81e-04 below, far outside scoreTolerance,
+	// so this pair is not a tie and the candidate order has nothing to decide.
 	const std::optional<KeyEstimate> c = lmms::estimateKey({note(60)});
-	checkKey(c, 0, KeyMode::Minor, 0.684191, "one note C");
-	checkRunnerUp(c, 0, KeyMode::Major, 0.598545, "one note C");
+	checkKey(c, 0, KeyMode::Major, 0.684473, "one note C");
+	checkRunnerUp(c, 0, KeyMode::Minor, 0.684191, "one note C");
+	QVERIFY2(std::fabs(c->score - c->runnerUpScore) > 1e-9, "one note C reported as a tie");
 
-	// Pitch class 11: 11 major and 4 major are the tied pair here, and 4 major comes
-	// first as a candidate - so the runner-up is 4 major, not 11 major.
+	// Pitch class 11: the same shape one note up, tonic 11 this time.
 	const std::optional<KeyEstimate> b = lmms::estimateKey({note(71)});
-	checkKey(b, 11, KeyMode::Minor, 0.684191, "one note B");
-	checkRunnerUp(b, 4, KeyMode::Major, 0.598545, "one note B");
+	checkKey(b, 11, KeyMode::Major, 0.684473, "one note B");
+	checkRunnerUp(b, 11, KeyMode::Minor, 0.684191, "one note B");
+	QVERIFY2(std::fabs(b->score - b->runnerUpScore) > 1e-9, "one note B reported as a tie");
 
-	// C and F#: two candidates tie at the top, and the earlier of them wins.
+	// C and F# at equal lengths: the majors of the two tonics line the very same two
+	// entries of the profile - profile[0] and profile[6], the same sum either way -
+	// up against the very same two equal weights, so they tie at the top and the
+	// earlier candidate wins. The two minors tie among themselves, lower down.
 	const std::optional<KeyEstimate> tritone = lmms::estimateKey({note(60), note(66)});
-	checkKey(tritone, 0, KeyMode::Minor, 0.281052, "C + F#");
-	checkRunnerUp(tritone, 6, KeyMode::Minor, 0.281052, "C + F#");
+	checkKey(tritone, 0, KeyMode::Major, 0.337232, "C + F#");
+	checkRunnerUp(tritone, 6, KeyMode::Major, 0.337232, "C + F#");
 	QVERIFY2(std::fabs(tritone->score - tritone->runnerUpScore) <= 1e-9,
 		"C + F# is not reported as a tie");
 
-	// The whole-tone scale: six candidates tie at the top.
+	// The whole-tone scale: the six majors of the even tonics tie at the top, and
+	// candidate order picks C.
 	const std::optional<KeyEstimate> wholeTone = lmms::estimateKey({note(60), note(62), note(64),
 		note(66), note(68), note(70)});
-	checkKey(wholeTone, 1, KeyMode::Major, 0.262168, "whole-tone scale");
-	checkRunnerUp(wholeTone, 3, KeyMode::Major, 0.262168, "whole-tone scale");
+	checkKey(wholeTone, 0, KeyMode::Major, 0.067952, "whole-tone scale");
+	checkRunnerUp(wholeTone, 2, KeyMode::Major, 0.067952, "whole-tone scale");
 	QVERIFY2(std::fabs(wholeTone->score - wholeTone->runnerUpScore) <= 1e-9,
 		"the whole-tone scale is not reported as a tie");
 }
 
 void EstimateKeyTest::a_transposed_tie_may_keep_the_reported_tonic()
 {
-	// A single note transposed by 7: the winner moves with the notes, but the tied
-	// pair 7 major / 0 major is decided by the candidate order, so the runner-up
-	// stays 0 major.
+	// A single note transposed by 7: neither the winner nor the runner-up is tied
+	// here, so both move with the notes - 7 major over 7 minor, exactly as 0 major
+	// stands over 0 minor for the note itself.
 	const std::optional<KeyEstimate> seventh = lmms::estimateKey({note(60 + 7)});
-	checkKey(seventh, 7, KeyMode::Minor, 0.684191, "single note transposed by 7");
-	checkRunnerUp(seventh, 0, KeyMode::Major, 0.598545, "single note transposed by 7");
+	checkKey(seventh, 7, KeyMode::Major, 0.684473, "single note transposed by 7");
+	checkRunnerUp(seventh, 7, KeyMode::Minor, 0.684191, "single note transposed by 7");
 
 	// C + F# transposed by 6 is the same pair of pitch classes again, so the answer
 	// is the one it already was.
 	const std::optional<KeyEstimate> original = lmms::estimateKey({note(60), note(66)});
 	const std::optional<KeyEstimate> bySix = lmms::estimateKey(shifted({note(60), note(66)}, 6));
 	checkSameExactly(bySix, original, "C + F# transposed by 6");
-	checkKey(bySix, 0, KeyMode::Minor, 0.281052, "C + F# transposed by 6");
+	checkKey(bySix, 0, KeyMode::Major, 0.337232, "C + F# transposed by 6");
 }
 
 void EstimateKeyTest::huge_lengths_and_note_order_change_nothing()
@@ -466,8 +474,8 @@ void EstimateKeyTest::huge_lengths_and_note_order_change_nothing()
 	const std::vector<KeyedNote> huge = scaled(C_F_G_C, 100000000);
 	checkSameExactly(lmms::estimateKey(huge), lmms::estimateKey(C_F_G_C), "every length * 100000000");
 	const std::optional<KeyEstimate> hugeEstimate = lmms::estimateKey(huge);
-	checkKey(hugeEstimate, 0, KeyMode::Major, 0.791843, "C-F-G-C with lengths * 1e8");
-	checkRunnerUp(hugeEstimate, 4, KeyMode::Minor, 0.703409, "C-F-G-C with lengths * 1e8");
+	checkKey(hugeEstimate, 0, KeyMode::Major, 0.958946, "C-F-G-C with lengths * 1e8");
+	checkRunnerUp(hugeEstimate, 7, KeyMode::Major, 0.744557, "C-F-G-C with lengths * 1e8");
 
 	// The histogram is a sum, so the order of the notes is irrelevant.
 	std::vector<KeyedNote> shuffled = C_F_G_C;
