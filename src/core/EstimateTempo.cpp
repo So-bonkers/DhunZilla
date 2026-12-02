@@ -166,21 +166,12 @@ std::optional<TempoEstimate> estimateTempo(const SampleFrame* buffer,
 		return std::nullopt;
 	}
 
-	// The normalized autocorrelation of the envelope over the lag range, and one
-	// hop below its fast end: the peak test below has to compare the fast range
-	// end against the correlation beyond the range, because the correlation of a
-	// real mix falls off from the first hop of the range - neighbouring envelope
-	// windows look alike through the macro shape of the song, and that similarity
-	// decays as the lag grows - and without a value to the left of `minLag` the
-	// last point of that falling slope counts as a peak there. The clamp keeps the
-	// loop from asking for lag 0; it is only reachable for a sample rate below
-	// about 854 Hz, where `minLag` is 1 itself, and it changes no answer there.
-	// Every lag is normalized by the energies of the two stretches that actually
+	// The normalized autocorrelation of the envelope over the lag range. Every
+	// lag is normalized by the energies of the two stretches that actually
 	// overlap at it, which is what makes the values comparable across lags, and
 	// clamping at 0 keeps an aperiodic buffer at 0 instead of a negative number.
-	const auto correlationStart = std::max<std::size_t>(1, minLag - 1);
 	std::vector<double> correlation(maxLag + 1, 0.0);
-	for (std::size_t lag = correlationStart; lag <= maxLag; ++lag)
+	for (std::size_t lag = minLag; lag <= maxLag; ++lag)
 	{
 		double products = 0.0;
 		double firstEnergy = 0.0;
@@ -200,10 +191,10 @@ std::optional<TempoEstimate> estimateTempo(const SampleFrame* buffer,
 			: 0.0;
 	}
 
-	// The octave band: a half- or double-tempo read of a beat has a clearly weaker
-	// peak than the true period. It is taken over the searched range only - the
-	// value computed one hop below `minLag` is there for the peak test at the fast
-	// range end and never raises the band.
+	// The octave rule: a half- or double-tempo read of a beat has a clearly
+	// weaker peak than the true period, and the true period is the shortest lag
+	// among the peaks that compete. Reading the largest value instead takes
+	// impulse clicks at 160 and 180 BPM as their half.
 	double highest = 0.0;
 	for (std::size_t lag = minLag; lag <= maxLag; ++lag)
 	{
@@ -211,40 +202,17 @@ std::optional<TempoEstimate> estimateTempo(const SampleFrame* buffer,
 	}
 	const double band = OCTAVE_BAND * highest;
 
-	// Which competing lag is the beat. A lag competes when it reaches the band and
-	// is a local maximum; at a range end the neighbour the test needs lies outside
-	// the range, and the two ends are treated deliberately asymmetrically: the fast
-	// end has to survive the correlation computed one hop below it, so being the
-	// last point of a falling slope is not being a peak there, while nothing beyond
-	// `maxLag` is ever required - a true period a little longer than `maxLag` has
-	// to be reported as the slow end of the range, and the answer never leaves
-	// 60..200 BPM. `lag > correlationStart` says exactly that: it is false only
-	// where no lag below this one was computed at all, which is the clamped start
-	// at a sample rate so low that `minLag` is 1.
-	//
-	// Among the competitors the beat period is the one the comb supports, not the
-	// one that happens to stick out highest: a real beat period is high in the
-	// correlation at the period *and* at its whole multiples, while a peak that
-	// only comes from a pattern repeating every two or three beats has nothing to
-	// its own name at those multiples. Reading one value per candidate therefore
-	// gives up on a true period that is weak in height but strong in support - a
-	// 125 BPM song read as 166.172, a 130 BPM song as 187.006. Summing the
-	// correlation at the whole multiples inside the range separates them. The
-	// octave preference survives, because a shorter lag always counts at least its
-	// own term plus every term the longer related lag counts, so scanning from the
-	// shortest lag and replacing only on a strictly higher score keeps the shorter
-	// lag on a tie. With no competitor at all - a buffer with no periodicity in the
-	// range, or one whose correlation only falls across it - `minLag` stays the
-	// answer, as before.
+	// Such a lag always exists: the lag of the largest value is a local maximum
+	// and reaches the band, and with `highest` 0 the first lag of the range does.
+	// Outside the range there is no neighbour to compare with at the two ends.
 	std::size_t peak = minLag;
-	double bestLevelScore = -1.0;
 	for (std::size_t lag = minLag; lag <= maxLag; ++lag)
 	{
 		if (correlation[lag] < band)
 		{
 			continue;
 		}
-		if (lag > correlationStart && correlation[lag] < correlation[lag - 1])
+		if (lag > minLag && correlation[lag] < correlation[lag - 1])
 		{
 			continue;
 		}
@@ -252,16 +220,8 @@ std::optional<TempoEstimate> estimateTempo(const SampleFrame* buffer,
 		{
 			continue;
 		}
-		double score = 0.0;
-		for (std::size_t multiple = 1; multiple <= 4 && multiple * lag <= maxLag; ++multiple)
-		{
-			score += correlation[multiple * lag];
-		}
-		if (score > bestLevelScore)
-		{
-			bestLevelScore = score;
-			peak = lag;
-		}
+		peak = lag;
+		break;
 	}
 
 	// Parabolic peak refinement. At a range end one of the two neighbours the fit
@@ -325,28 +285,6 @@ std::optional<TempoEstimate> estimateTempo(const SampleFrame* buffer,
 	// The height of the chosen peak: at most 1 by Cauchy-Schwarz, and the cap is
 	// there because rounding can land a hair above it.
 	estimate.confidence = std::min(1.0, correlation[peak]);
-
-	// A metrical level is a pattern that returns, and the second repetition inside
-	// the searched window is the evidence that it returns. `lag` is the refined
-	// period of the chosen peak in hops - the same value the tempo above is computed
-	// from - so `2 * lag` is the hop the level comes back at. When that lies beyond
-	// `maxLag` the range correlated this level at exactly one lag: its single height
-	// can still be the best the range has, because every level below ~120 BPM looks
-	// like that from both sides - a song's genuinely slow tempo and a half-speed
-	// read of a fast one are indistinguishable here, and WP-1037 measured how high
-	// one such unconfirmed observation can stand (0.53, then 0.47 for the same song
-	// on another render) - but nothing in the window shows it repeating, so it is one
-	// observation and carries half the weight, the same half the octave band already
-	// uses for levels that have to compete from below. `confidence` is the "more
-	// likely right than wrong" number, and a single observation may not claim it. The
-	// floor is what puts a period sitting off the hop grid on the right side: at
-	// 48000 Hz the 120 BPM period is 93.75 hops, its repetition at 187.5 lies between
-	// the last two measured hops, and the correlation at hop 187 (0.765 on the clean
-	// 120 BPM click track) is that second observation.
-	if (std::floor(2.0 * lag) > static_cast<double>(maxLag))
-	{
-		estimate.confidence *= 0.5;
-	}
 
 	return estimate;
 }
