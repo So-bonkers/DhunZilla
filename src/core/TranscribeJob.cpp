@@ -1,0 +1,269 @@
+/*
+ * TranscribeJob.cpp - implementation of lmms::ai::TranscribeJob: submit the
+ *                     sidecar's "basicpitch"/"transcribe" job, follow it from
+ *                     a timer and report the notes of the MIDI file it wrote
+ *
+ * Copyright (c) 2026 DhunZilla contributors
+ *
+ * This file is part of LMMS - https://lmms.io
+ *
+ * This program is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU
+ * License as published by the Free Software Foundation; either
+ * version 2 of the License, or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public
+ * License along with this program (see COPYING); if not, write to the
+ * Free Software Foundation, Inc., 51 Franklin Street, Fifth Floor,
+ * Boston, MA 02110-1301 USA.
+ *
+ */
+
+#include "TranscribeJob.h"
+
+#include <QDir>
+#include <QJsonObject>
+#include <QJsonValue>
+
+#include "AiSidecarClient.h"
+#include "MidiFileReader.h"
+
+namespace lmms {
+namespace ai {
+
+namespace {
+
+constexpr int defaultPollIntervalMs = 500;
+constexpr int defaultJobTimeoutMs = 300000;
+
+// The percent of a snapshot's "progress": that number times 100, truncated
+// toward zero, then clamped into 0..100. The bounds are applied before the
+// cast, so an absurd value cannot leave the double's range.
+int percentOf(double progress)
+{
+	if (progress >= 1.0)
+	{
+		return 100;
+	}
+	if (progress <= 0.0)
+	{
+		return 0;
+	}
+	return static_cast<int>(progress * 100.0);
+}
+
+} // namespace
+
+TranscribeJob::TranscribeJob(int port, const QString& audioFile, QObject* parent)
+	: QObject(parent),
+	  m_port(port),
+	  m_audioFile(audioFile),
+	  m_pollIntervalMs(defaultPollIntervalMs),
+	  m_jobTimeoutMs(defaultJobTimeoutMs),
+	  m_started(false),
+	  m_running(false)
+{
+	m_submitTimer.setSingleShot(true);
+	m_pollTimer.setSingleShot(true);
+	connect(&m_submitTimer, &QTimer::timeout, this, &TranscribeJob::submit);
+	connect(&m_pollTimer, &QTimer::timeout, this, &TranscribeJob::poll);
+}
+
+void TranscribeJob::setPollInterval(int milliseconds)
+{
+	m_pollIntervalMs = milliseconds;
+}
+
+int TranscribeJob::pollInterval() const
+{
+	return m_pollIntervalMs;
+}
+
+void TranscribeJob::setJobTimeout(int milliseconds)
+{
+	m_jobTimeoutMs = milliseconds;
+}
+
+int TranscribeJob::jobTimeout() const
+{
+	return m_jobTimeoutMs;
+}
+
+void TranscribeJob::start()
+{
+	// One job per object: a job that is running, or already over however it
+	// ended, is never started again. This is the job's own state, kept apart
+	// from running(), which is false again the moment the job is over.
+	if (m_started)
+	{
+		return;
+	}
+	m_started = true;
+	m_running = true;
+
+	// The job's own clock runs from here, not from the submit. Nothing has
+	// been sent yet and nothing is blocked for: the submit goes out when the
+	// event loop gets to this timer.
+	m_clock.start();
+	m_submitTimer.start(0);
+}
+
+bool TranscribeJob::running() const
+{
+	return m_running;
+}
+
+void TranscribeJob::submit()
+{
+	// "audio_path" is the sidecar's parameter naming the file of a transcribe
+	// job, and it carries the path exactly as the constructor got it - a
+	// relative path stays relative, nothing is cleaned or resolved. The audio
+	// file itself is never opened here.
+	QJsonObject params;
+	params.insert("audio_path", m_audioFile);
+
+	QString error;
+	QString jobId;
+	if (!submitJob(m_port, "basicpitch", "transcribe", params, &jobId, &error))
+	{
+		failWith(error);
+		return;
+	}
+	m_jobId = jobId;
+
+	// Armed only now, so the first status request comes no sooner than a full
+	// poll interval after the submit came back.
+	m_pollTimer.start(m_pollIntervalMs);
+}
+
+void TranscribeJob::poll()
+{
+	// The deadline is looked at here and only here - and never again once the
+	// request is out, so a late answer is still handled as usual.
+	if (m_clock.hasExpired(m_jobTimeoutMs))
+	{
+		failWith(QStringLiteral("sidecar job timed out after %1 ms")
+			.arg(m_jobTimeoutMs));
+		return;
+	}
+
+	// One status request, and its answer is the snapshot itself - asking the
+	// sidecar for the same snapshot a second time would only double the
+	// requests.
+	QJsonObject status;
+	QString error;
+	if (!jobStatus(m_port, m_jobId, &status, &error))
+	{
+		failWith(error);
+		return;
+	}
+
+	// The "state" string decides, not the presence of a result.
+	const QString state = status.value("state").toString();
+	if (state == QLatin1String("done"))
+	{
+		const QJsonValue resultValue = status.value("result");
+		if (!resultValue.isObject())
+		{
+			failWith(QStringLiteral("no result for job %1").arg(m_jobId));
+			return;
+		}
+		// The transcriber names its MIDI file under result.artifacts.midi;
+		// the rest of that result object means nothing to this job.
+		const QJsonValue artifactsValue = resultValue.toObject().value("artifacts");
+		if (!artifactsValue.isObject())
+		{
+			failWith(QStringLiteral("no MIDI file for job %1").arg(m_jobId));
+			return;
+		}
+		const QJsonValue midiValue = artifactsValue.toObject().value("midi");
+		if (!midiValue.isString() || midiValue.toString().isEmpty())
+		{
+			failWith(QStringLiteral("no MIDI file for job %1").arg(m_jobId));
+			return;
+		}
+		// The path is used exactly as the sidecar sent it, and only if it is
+		// absolute. A relative one - what a sidecar started with a relative
+		// --jobs-dir answers with - would be resolved against this process's
+		// current directory and could read a file that has nothing to do with
+		// the job, so the job names it instead of guessing where it belongs.
+		const QString midiFile = midiValue.toString();
+		if (!QDir::isAbsolutePath(midiFile))
+		{
+			failWith(QStringLiteral("artifacts.midi must be an absolute path: %1")
+				.arg(midiFile));
+			return;
+		}
+
+		QString readError;
+		const auto notes = readMidiNotes(midiFile, &readError);
+		if (!notes)
+		{
+			failWith(readError);
+			return;
+		}
+		// A file without a single note is a stated outcome, not a failure, and
+		// nothing of it goes anywhere: this class only counts.
+		finishWith(static_cast<int>(notes->size()));
+		return;
+	}
+
+	if (state == QLatin1String("failed"))
+	{
+		const QJsonValue errorValue = status.value("error");
+		const QJsonObject errorObject = errorValue.toObject();
+		if (errorValue.isObject() && errorObject.value("message").isString())
+		{
+			failWith(QStringLiteral("job %1 failed: %2")
+				.arg(m_jobId, errorObject.value("message").toString()));
+		}
+		else
+		{
+			failWith(QStringLiteral("job %1 failed").arg(m_jobId));
+		}
+		return;
+	}
+
+	if (state == QLatin1String("cancelled"))
+	{
+		failWith(QStringLiteral("job %1 cancelled").arg(m_jobId));
+		return;
+	}
+
+	// queued, running, cancelling, an unknown state or no state at all: still
+	// going.
+	const QJsonValue progressValue = status.value("progress");
+	if (progressValue.isDouble())
+	{
+		emit progress(percentOf(progressValue.toDouble()));
+	}
+
+	// Re-armed only now that the answer came back, so one request at a time:
+	// the request itself keeps processing events while it waits, and a timer
+	// armed before it would put a second request out into that same wait.
+	m_pollTimer.start(m_pollIntervalMs);
+}
+
+void TranscribeJob::finishWith(int notes)
+{
+	m_submitTimer.stop();
+	m_pollTimer.stop();
+	m_running = false;
+	emit finished(notes);
+}
+
+void TranscribeJob::failWith(const QString& error)
+{
+	m_submitTimer.stop();
+	m_pollTimer.stop();
+	m_running = false;
+	emit failed(error);
+}
+
+} // namespace ai
+} // namespace lmms

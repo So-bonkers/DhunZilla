@@ -40,6 +40,7 @@ set(LMMS_TESTS
 	src/core/StemSplitJobTest.cpp
 	src/core/StemSplitProgressWindowTest.cpp
 	src/core/TimelineTest.cpp
+	src/core/TranscribeJobTest.cpp
 	src/tracks/AutomationTrackTest.cpp
 )
 
