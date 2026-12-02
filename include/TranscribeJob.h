@@ -39,34 +39,44 @@ namespace lmms {
 namespace ai {
 
 /**
-	\brief Runs one transcription job of an already running sidecar and reports
-		the notes of the MIDI file it produced.
+	\brief Runs one transcription job of an already running sidecar and puts
+		the notes of the MIDI file it produced into the open song.
 	\param port Port the sidecar listens on (1..65535); it is contacted on
 		127.0.0.1 only. This class never starts or stops a sidecar - the
 		caller owns it and hands its port over.
 	\param audioFile The file to transcribe, sent as the job's only parameter
-		"audio_path" exactly as given: a relative path stays relative.
+		"audio_path" exactly as given: a relative path stays relative. It also
+		gives the new track its name.
 	\param parent Usual QObject parent.
 
 	`start()` submits `{"backend": "basicpitch", "task": "transcribe",
 	"params": {"audio_path": <audioFile>}}`, then asks for the job snapshot
 	once per pollInterval() until the job reports a terminal state. On "done"
 	the MIDI file is the "midi" key inside the result's "artifacts" object and
-	goes through readMidiNotes(), whose note count is what finished() reports;
-	any other terminal state ends the job with the sidecar's own message. A
-	"midi" that is not an absolute path ends the job naming it, because a
-	sidecar run with a relative "--jobs-dir" answers with relative paths and
-	this class does not guess which directory they are relative to. One job
-	sends at most one request at a time and ends with exactly one of
-	finished() and failed().
+	goes through readMidiNotes(); its notes then go through addNoteTrack()
+	into `Engine::getSong()`, which adds one mixer channel, one instrument
+	track holding exactly one MIDI clip, and nothing else. finished() reports
+	the number of tracks that was added: 1 for notes that arrived and were
+	added, 0 for a MIDI file without a single note - a stated outcome, not a
+	failure, and it adds nothing. The new track and its mixer channel are
+	named after `audioFile`, never after the MIDI file the sidecar wrote; an
+	`audioFile` without a usable name gets the name "transcription", because
+	addNoteTrack() refuses an empty one. Adding the track needs an initialized
+	engine. Any other terminal state ends the job with the sidecar's own
+	message, and so does a note list addNoteTrack() refuses, with that
+	refusal's message unchanged; neither adds anything to the song. A "midi"
+	that is not an absolute path ends the job naming it, because a sidecar run
+	with a relative "--jobs-dir" answers with relative paths and this class
+	does not guess which directory they are relative to. One job sends at most
+	one request at a time and ends with exactly one of finished() and
+	failed().
 
-	This package only follows the job and reports: nothing is added to the
-	song, no track, no clip and no mixer channel, and everything already in
-	the song stays exactly as it was. Everything runs on the thread that owns
-	the object, so a job must never be used from an engine or realtime thread.
-	The only place anything blocks is inside the sidecar client, which keeps
-	processing events while a request is out; the job itself just arms timers.
-	Nothing here opens, reads or writes `audioFile`.
+	What is already in the song keeps its place, its name and its clips, and
+	the tempo of the song is never touched. Everything runs on the thread that
+	owns the object, so a job must never be used from an engine or realtime
+	thread. The only place anything blocks is inside the sidecar client, which
+	keeps processing events while a request is out; the job itself just arms
+	timers. Nothing here opens, reads or writes `audioFile`.
 */
 class LMMS_EXPORT TranscribeJob : public QObject
 {
@@ -92,15 +102,15 @@ public:
 signals:
 	//! A non-terminal snapshot carried a numeric progress.
 	void progress(int percent);
-	//! The transcription arrived: the number of notes of its MIDI file.
-	void finished(int notes);
-	//! The job ended without a note count, with one message.
+	//! The transcription arrived: the number of tracks added to the song.
+	void finished(int tracks);
+	//! The job ended without a track in the song, with one message.
 	void failed(const QString& error);
 
 private:
 	void submit();
 	void poll();
-	void finishWith(int notes);
+	void finishWith(int tracks);
 	void failWith(const QString& error);
 
 	int m_port;

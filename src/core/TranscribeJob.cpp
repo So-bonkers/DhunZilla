@@ -1,7 +1,8 @@
 /*
  * TranscribeJob.cpp - implementation of lmms::ai::TranscribeJob: submit the
  *                     sidecar's "basicpitch"/"transcribe" job, follow it from
- *                     a timer and report the notes of the MIDI file it wrote
+ *                     a timer and put the notes of the MIDI file it wrote into
+ *                     the open song as one note track
  *
  * Copyright (c) 2026 DhunZilla contributors
  *
@@ -27,11 +28,15 @@
 #include "TranscribeJob.h"
 
 #include <QDir>
+#include <QFileInfo>
 #include <QJsonObject>
 #include <QJsonValue>
 
 #include "AiSidecarClient.h"
+#include "Engine.h"
 #include "MidiFileReader.h"
+#include "NoteImport.h"
+#include "Song.h"
 
 namespace lmms {
 namespace ai {
@@ -207,9 +212,38 @@ void TranscribeJob::poll()
 			failWith(readError);
 			return;
 		}
-		// A file without a single note is a stated outcome, not a failure, and
-		// nothing of it goes anywhere: this class only counts.
-		finishWith(static_cast<int>(notes->size()));
+		// A file without a single note is a stated outcome, not a failure: it
+		// gets no track at all, and the importer is not even asked - it would
+		// refuse an empty list with a message of its own.
+		if (notes->empty())
+		{
+			finishWith(0);
+			return;
+		}
+
+		// The track is named after the audio file the caller handed this job,
+		// never after the MIDI file the sidecar wrote: the user asked for a
+		// transcription of that file, and the job's output directory is none of
+		// their business. baseName() cuts at the first dot and is empty for a
+		// path with no file name of its own, and the importer refuses an empty
+		// name, so such a file gets a name of its own.
+		QString name = QFileInfo(m_audioFile).baseName();
+		if (name.isEmpty())
+		{
+			name = QStringLiteral("transcription");
+		}
+
+		// The whole list in this one call, exactly as readMidiNotes() returned
+		// it: the importer makes the one channel, the one track and the one clip
+		// out of it, and refuses a list it cannot take without adding anything.
+		QString importError;
+		if (!addNoteTrack(*notes, name, Engine::getSong(), &importError))
+		{
+			failWith(importError);
+			return;
+		}
+		// One track, however many notes went into it.
+		finishWith(1);
 		return;
 	}
 
@@ -249,12 +283,12 @@ void TranscribeJob::poll()
 	m_pollTimer.start(m_pollIntervalMs);
 }
 
-void TranscribeJob::finishWith(int notes)
+void TranscribeJob::finishWith(int tracks)
 {
 	m_submitTimer.stop();
 	m_pollTimer.stop();
 	m_running = false;
-	emit finished(notes);
+	emit finished(tracks);
 }
 
 void TranscribeJob::failWith(const QString& error)

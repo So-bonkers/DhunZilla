@@ -1,7 +1,9 @@
 /*
  * TranscribeJobTest.cpp - unit tests for lmms::ai::TranscribeJob against a
  *                         fake sidecar on 127.0.0.1 and hand-written .mid
- *                         fixtures in a temporary directory
+ *                         fixtures in a temporary directory: what a terminal
+ *                         snapshot does to the signal, and what a "done"
+ *                         snapshot adds to the open song
  *
  * Copyright (c) 2026 DhunZilla contributors
  *
@@ -26,7 +28,10 @@
 
 #include <QtTest>
 
+#include <algorithm>
 #include <functional>
+#include <tuple>
+#include <vector>
 
 #include <QCoreApplication>
 #include <QByteArray>
@@ -45,12 +50,21 @@
 #include <QTimer>
 
 #include "Engine.h"
+#include "Instrument.h"
+#include "InstrumentTrack.h"
+#include "MidiClip.h"
 #include "Mixer.h"
+#include "Note.h"
 #include "Song.h"
 #include "Track.h"
 #include "TranscribeJob.h"
 
 namespace {
+
+// The helpers below look at the engine's own types and at the job; every slot
+// keeps its own using-declaration on top of these.
+using namespace lmms;
+using namespace lmms::ai;
 
 // A fake AI sidecar: a QTcpServer on 127.0.0.1 on an OS-picked port that
 // answers every request with the next canned response and records what it
@@ -332,6 +346,43 @@ QByteArray noNoteEvents()
 	return hex("00 FF 2F 00");
 }
 
+//! The three notes of threeNoteEvents(), on three different MIDI channels
+//! (0, 5 and 11) instead of one: the same keys, the same ticks and the same
+//! velocities, so the same clip must come out of it.
+QByteArray threeChannelNoteEvents()
+{
+	return hex("00 90 3C 5A"   // on  60 ch 0  at tick 0
+		"60 80 3C 40"         // off 60 ch 0  96 ticks later
+		"30 95 40 5A"         // on  64 ch 5  48 ticks later, tick 144
+		"60 85 40 40"         // off 64 ch 5  96 ticks later
+		"78 9B 47 5A"         // on  71 ch 11 120 ticks later, tick 360
+		"60 8B 47 40"         // off 71 ch 11 96 ticks later
+		"00 FF 2F 00");       // end of track
+}
+
+//! One note, a single note-on and its note-off.
+QByteArray oneNoteEvents()
+{
+	return hex("00 90 3C 5A 60 80 3C 40 00 FF 2F 00");
+}
+
+/**
+	A file the MIDI reader still accepts and the importer of the song refuses.
+	Its division is 1 - one tick per quarter note - and its only note starts at
+	tick 100000000, the reader's own limit, which is still inside it. With no
+	set tempo event the reader uses 120 BPM, so that tick is 50000000 seconds:
+	far past the end the importer allows, so the importer refuses the list with
+	its own message and adds nothing. The delta time 100000000 needs all four
+	bytes of a variable-length number: AF D7 C2 00.
+*/
+QByteArray farAwayNoteEvents()
+{
+	return hex("AF D7 C2 00"   // 100000000 ticks after the start of the track
+		"90 3C 5A"            // on 60, velocity 90
+		"00 80 3C 40"         // off 60 at that same tick
+		"00 FF 2F 00");       // end of track
+}
+
 //! A done snapshot in the shape the real sidecar answers: the MIDI file the
 //! transcriber wrote is result.artifacts.midi, `raw_dir` really is null, and
 //! the rest of that result object means nothing to this job.
@@ -356,6 +407,126 @@ QJsonObject sentBody(const QByteArray& request)
 	return parsedJson(request.mid(bodyStart));
 }
 
+//! A job against a sidecar that answers the submit and exactly one "done"
+//! snapshot naming `midiFile`, with the three spies already attached. Only the
+//! slots that repeat the same setup use this; the slot that shows the whole
+//! done branch spells it out itself.
+struct DoneRun
+{
+	DoneRun(const QString& midiFile, const QString& audioFile)
+		: job(fake.port(), audioFile),
+		  progressSpy(&job, &TranscribeJob::progress),
+		  finishedSpy(&job, &TranscribeJob::finished),
+		  failedSpy(&job, &TranscribeJob::failed)
+	{
+		fake.enqueue({202, "{\"job_id\":\"j7\"}", true, 0});
+		fake.enqueue({200, doneSnapshot(midiFile), true, 0});
+		job.setPollInterval(5);
+	}
+
+	//! The job over - the same pump every other slot uses.
+	bool run(int maxMs = 8000)
+	{
+		job.start();
+		return pumpUntil([this]() { return !job.running(); }, maxMs);
+	}
+
+	FakeSidecar fake;
+	TranscribeJob job;
+	QSignalSpy progressSpy;
+	QSignalSpy finishedSpy;
+	QSignalSpy failedSpy;
+};
+
+//! The observable content of one clip note, as plain numbers.
+struct NoteTicks
+{
+	int position;
+	int length;
+	int key;
+	int volume;
+
+	bool operator==(const NoteTicks& other) const = default;
+	bool operator<(const NoteTicks& other) const
+	{
+		return std::tie(position, length, key, volume)
+			< std::tie(other.position, other.length, other.key, other.volume);
+	}
+};
+
+QString describe(const std::vector<NoteTicks>& notes)
+{
+	QString out;
+	for (const auto& note : notes)
+	{
+		out += QString(" (%1,%2,%3,%4)").arg(note.position).arg(note.length)
+			.arg(note.key).arg(note.volume);
+	}
+	return out;
+}
+
+//! The notes of the single clip of `track`, sorted - the order inside a clip is
+//! LMMS's own, so a test compares the set and not the indices.
+std::vector<NoteTicks> clipNotes(Track* track)
+{
+	Q_ASSERT(track != nullptr);
+	Q_ASSERT(track->numOfClips() == 1);
+	const auto& notes = static_cast<MidiClip*>(track->getClips().front())->notes();
+	auto out = std::vector<NoteTicks>();
+	for (const auto* note : notes)
+	{
+		out.push_back(NoteTicks{note->pos().getTicks(), note->length().getTicks(),
+			note->key(), int(note->getVolume())});
+	}
+	std::sort(out.begin(), out.end());
+	return out;
+}
+
+//! Empty when the single clip of `track` holds exactly `expected`, and a
+//! description of the difference otherwise.
+QByteArray noteMismatch(Track* track, const std::vector<NoteTicks>& expected)
+{
+	const auto got = clipNotes(track);
+	if (got == expected)
+	{
+		return QByteArray();
+	}
+	return QStringLiteral("expected%1, got%2")
+		.arg(describe(expected), describe(got)).toUtf8();
+}
+
+//! Everything of the song a job may be checked against: the very track objects
+//! with their clip counts, the mixer channels with their names and volumes, and
+//! the tempo.
+struct SongSnapshot
+{
+	std::vector<Track*> tracks;
+	std::vector<int> clipsPerTrack;
+	std::vector<QString> channelNames;
+	std::vector<float> channelVolumes;
+	int channelCount = 0;
+	int tempo = 0;
+};
+
+SongSnapshot snapshotSong(Song* song)
+{
+	auto out = SongSnapshot();
+	for (Track* track : song->tracks())
+	{
+		out.tracks.push_back(track);
+		out.clipsPerTrack.push_back(track->numOfClips());
+	}
+	out.channelCount = Engine::mixer()->numChannels();
+	for (int channel = 0; channel < out.channelCount; ++channel)
+	{
+		MixerChannel* mixerChannel = Engine::mixer()->mixerChannel(channel);
+		out.channelNames.push_back(mixerChannel->m_name);
+		out.channelVolumes.push_back(mixerChannel->m_volumeModel.value());
+	}
+	out.tempo = int(song->getTempo());
+	return out;
+}
+
 } // namespace
 
 class TranscribeJobTest : public QObject
@@ -366,6 +537,12 @@ private slots:
 	void initTestCase()
 	{
 		using namespace lmms;
+		// A test binary sits in <build>/tests and the plugins are in
+		// <build>/plugins; PluginFactory only looks next to the executable.
+		// Without this the added track silently gets a DummyInstrument instead
+		// of the tripleoscillator plugin addNoteTrack() asks for.
+		qputenv("LMMS_PLUGIN_DIR",
+			(QCoreApplication::applicationDirPath() + "/../plugins").toUtf8());
 		Engine::init(true);
 	}
 
@@ -734,36 +911,54 @@ private slots:
 		QCOMPARE(int(song->getTempo()), tempoBefore);
 	}
 
-	// A real done snapshot over a hand-written 3-note .mid: finished(3), and
-	// the song keeps its track, its mixer channels and its tempo exactly.
-	void the_done_snapshot_reports_the_notes_and_adds_nothing()
+	// A real done snapshot over a hand-written 3-note .mid: finished(1) - one
+	// track, never a note count - exactly one new instrument track appended
+	// after the track that was already there, named after the AUDIO file and not
+	// after the .mid, one mixer channel of its own with that same name, one clip
+	// at position 0 holding the three notes as the whole ticks of the song's own
+	// tempo of 144 BPM, and the tempo, that track and those channels unchanged.
+	// A start() afterwards adds no second track.
+	void the_done_snapshot_adds_one_note_track()
 	{
 		using namespace lmms;
 		using namespace lmms::ai;
 
 		QTemporaryDir dir;
 		QVERIFY(dir.isValid());
-		const QString midiFile = dir.path() + "/transcription.mid";
+		// A .mid whose own name must not turn up anywhere in the song.
+		const QString midiFile = dir.path() + "/sidecar_output.mid";
 		QVERIFY(writeFile(midiFile, midiFileOf(threeNoteEvents())));
 		const QByteArray midiBefore = readFile(midiFile);
 		QVERIFY(!midiBefore.isEmpty());
 
-		// Something already in the song, which must not change.
 		Song* song = Engine::getSong();
+		// 192 ticks per bar at 144 BPM is 115.2 ticks per second; the job and
+		// the importer of the song use exactly this tempo and never touch it.
+		song->setTempo(144);
+
+		// Something already in the song, which must keep its place, its name,
+		// its clip count and its channel settings.
 		Track* kept = Track::create(Track::Type::Pattern, song);
 		QVERIFY(kept != nullptr);
 		kept->setName("keep me");
+		// A mixer channel with a setting out of the ordinary, so that "the
+		// channels that were there keep their settings" checks a real value.
+		const int keptChannel = Engine::mixer()->createChannel();
+		MixerChannel* keptMixerChannel = Engine::mixer()->mixerChannel(keptChannel);
+		keptMixerChannel->m_name = "the old channel";
+		keptMixerChannel->m_volumeModel.setValue(0.25f);
 
-		const int tracksBefore = static_cast<int>(song->tracks().size());
-		const int channelsBefore = static_cast<int>(Engine::mixer()->numChannels());
-		const int tempoBefore = int(song->getTempo());
+		const auto before = snapshotSong(song);
+		QCOMPARE(int(song->getTempo()), 144);
 
 		FakeSidecar fake;
 		QVERIFY(fake.ok());
 		fake.enqueue({202, "{\"job_id\":\"j7\"}", true, 0});
 		fake.enqueue({200, doneSnapshot(midiFile), true, 0});
 
-		TranscribeJob job(fake.port(), dir.path() + "/song.wav");
+		// The audio file is only ever named here, never opened; its base name is
+		// what the new track and its channel are called.
+		TranscribeJob job(fake.port(), "/j/take 03.wav");
 		job.setPollInterval(5);
 		QSignalSpy progressSpy(&job, &TranscribeJob::progress);
 		QSignalSpy finishedSpy(&job, &TranscribeJob::finished);
@@ -774,36 +969,380 @@ private slots:
 
 		QCOMPARE(failedSpy.count(), 0);
 		QCOMPARE(finishedSpy.count(), 1);
-		QCOMPARE(finishedSpy.at(0).at(0).toInt(), 3);
+		// Three notes went in, ONE track came out.
+		QCOMPARE(finishedSpy.at(0).at(0).toInt(), 1);
 		QCOMPARE(progressSpy.count(), 0); // the done snapshot reports nothing
 		QCOMPARE(fake.requestCount(), 2);
 		QVERIFY(!job.running());
 		qDebug().noquote() << QStringLiteral("the real done snapshot over %1 "
-			"reported %2 notes").arg(midiFile)
-			.arg(finishedSpy.at(0).at(0).toInt());
+			"added %2 track for the audio file \"/j/take 03.wav\" at %3 BPM")
+			.arg(midiFile).arg(finishedSpy.at(0).at(0).toInt()).arg(144);
 
-		// Nothing was added to the song: no track, no clip, no mixer channel,
-		// and the track that was already there is untouched.
-		QCOMPARE(static_cast<int>(song->tracks().size()), tracksBefore);
-		QCOMPARE(static_cast<int>(Engine::mixer()->numChannels()), channelsBefore);
-		QCOMPARE(int(song->getTempo()), tempoBefore);
+		// Exactly one new track, appended after every track that was there, and
+		// those keep their very identity and their clip counts.
+		const auto& tracks = song->tracks();
+		QCOMPARE(static_cast<int>(tracks.size()),
+			static_cast<int>(before.tracks.size()) + 1);
+		for (std::size_t i = 0; i < before.tracks.size(); ++i)
+		{
+			QCOMPARE(tracks[i], before.tracks[i]);
+			QCOMPARE(tracks[i]->numOfClips(), before.clipsPerTrack[i]);
+		}
+		Track* added = tracks[before.tracks.size()];
+		QVERIFY(added != kept);
+		QCOMPARE(int(added->type()), static_cast<int>(Track::Type::Instrument));
+		// named after the audio file, and NOT after the .mid the sidecar wrote
+		QCOMPARE(added->name(), QString("take 03"));
+		QVERIFY(added->name() != QString("sidecar_output"));
+
+		// The instrument is the one addNoteTrack() gives it, really loaded.
+		auto instrumentTrack = static_cast<InstrumentTrack*>(added);
+		QCOMPARE(QString::fromUtf8(instrumentTrack->instrument()->descriptor()->name),
+			QStringLiteral("tripleoscillator"));
+
+		// Exactly one new mixer channel, at the end of the channel list, with the
+		// track's own name, and that track is routed to it.
+		const int newChannel = before.channelCount;
+		QCOMPARE(static_cast<int>(Engine::mixer()->numChannels()), newChannel + 1);
+		QVERIFY(instrumentTrack->mixerChannelModel()->value() != 0);
+		QCOMPARE(instrumentTrack->mixerChannelModel()->value(), newChannel);
+		QCOMPARE(Engine::mixer()->mixerChannel(newChannel)->m_name,
+			QString("take 03"));
+		// Every channel that was there keeps its name and its volume.
+		for (int channel = 0; channel < before.channelCount; ++channel)
+		{
+			MixerChannel* old = Engine::mixer()->mixerChannel(channel);
+			QCOMPARE(old->m_name, before.channelNames[channel]);
+			QCOMPARE(old->m_volumeModel.value(), before.channelVolumes[channel]);
+		}
+
+		// Exactly one clip, at position 0, holding all three notes: MIDI
+		// division 480 at the default tempo is a tick per 1/960 s, so the notes
+		// start at 0 s, 0.15 s and 0.375 s and are each 0.1 s long - 115.2 ticks
+		// per second makes that (0,12), (17,12) and (43,12), and the velocity 90
+		// of 127 becomes volume 71.
+		QCOMPARE(added->numOfClips(), 1);
+		QCOMPARE(added->getClips().front()->startPosition().getTicks(), 0);
+		const auto expected = std::vector<NoteTicks>{
+			{0, 12, 60, 71}, {17, 12, 64, 71}, {43, 12, 71, 71}};
+		const auto mismatch = noteMismatch(added, expected);
+		QVERIFY2(mismatch.isEmpty(), mismatch.constData());
+
+		// The tempo of the song is never changed, and what was already there is
+		// exactly what it was.
+		QCOMPARE(int(song->getTempo()), 144);
 		QCOMPARE(kept->name(), QString("keep me"));
 		QCOMPARE(kept->numOfClips(), 0);
+		QCOMPARE(keptMixerChannel->m_name, QString("the old channel"));
+		QCOMPARE(keptMixerChannel->m_volumeModel.value(), 0.25f);
 		QCOMPARE(readFile(midiFile), midiBefore); // the .mid is only ever read
 
-		// One terminal signal per job, also from inside the finished() slot:
-		// a start() called there sends nothing more and signals nothing more.
+		// One terminal signal per job, and no second track: a start() after the
+		// job ended - and one from inside the finished() slot, see the slot with
+		// that name - asks for nothing and adds nothing.
+		const int tracksAfter = static_cast<int>(song->tracks().size());
+		const int channelsAfter = static_cast<int>(Engine::mixer()->numChannels());
 		job.start();
 		pumpEventsFor(600);
 		QCOMPARE(fake.requestCount(), 2);
 		QCOMPARE(finishedSpy.count(), 1);
 		QCOMPARE(failedSpy.count(), 0);
 		QVERIFY(!job.running());
+		QCOMPARE(static_cast<int>(song->tracks().size()), tracksAfter);
+		QCOMPARE(static_cast<int>(Engine::mixer()->numChannels()), channelsAfter);
+	}
+
+	// The same .mid at a second song tempo lands on other whole ticks: the
+	// importer converts the seconds at the tempo the song has at that moment -
+	// 72 ticks per second at 90 BPM - and the job changes no tempo itself.
+	void the_same_midi_at_a_second_song_tempo()
+	{
+		using namespace lmms;
+		using namespace lmms::ai;
+
+		QTemporaryDir dir;
+		QVERIFY(dir.isValid());
+		const QString midiFile = dir.path() + "/sidecar_output.mid";
+		QVERIFY(writeFile(midiFile, midiFileOf(threeNoteEvents())));
+
+		Song* song = Engine::getSong();
+		song->setTempo(90);
+		const auto before = snapshotSong(song);
+
+		DoneRun run(midiFile, "/j/take 03.wav");
+		QVERIFY(run.fake.ok());
+		QVERIFY2(run.run(), "the done snapshot never ended the job");
+
+		QCOMPARE(run.failedSpy.count(), 0);
+		QCOMPARE(run.finishedSpy.count(), 1);
+		QCOMPARE(run.finishedSpy.at(0).at(0).toInt(), 1);
+
+		Track* added = song->tracks()[before.tracks.size()];
+		QCOMPARE(added->name(), QString("take 03"));
+		QCOMPARE(added->numOfClips(), 1);
+		// 0 s, 0.15 s and 0.375 s at 72 ticks per second, 0.1 s long: (0,7),
+		// (11,7) and (27,7) - the very same file, other ticks.
+		const auto expected = std::vector<NoteTicks>{
+			{0, 7, 60, 71}, {11, 7, 64, 71}, {27, 7, 71, 71}};
+		const auto mismatch = noteMismatch(added, expected);
+		QVERIFY2(mismatch.isEmpty(), mismatch.constData());
+		qDebug().noquote() << QStringLiteral("the same .mid at %1 BPM gave%2")
+			.arg(90).arg(describe(clipNotes(added)));
+
+		QCOMPARE(int(song->getTempo()), 90); // the job never changed it
+		QCOMPARE(static_cast<int>(Engine::mixer()->numChannels()),
+			before.channelCount + 1);
+	}
+
+	// The notes of every MIDI channel of the file end up in the ONE clip of the
+	// ONE added track: MidiFileNote::channel means nothing to an LMMS note, so
+	// three channels give the same clip three notes on channel 0 would.
+	void notes_of_three_midi_channels_become_one_clip()
+	{
+		using namespace lmms;
+		using namespace lmms::ai;
+
+		QTemporaryDir dir;
+		QVERIFY(dir.isValid());
+		const QString midiFile = dir.path() + "/three_channels.mid";
+		QVERIFY(writeFile(midiFile, midiFileOf(threeChannelNoteEvents())));
+
+		Song* song = Engine::getSong();
+		song->setTempo(144);
+		const auto before = snapshotSong(song);
+
+		DoneRun run(midiFile, "three channels.wav");
+		QVERIFY(run.fake.ok());
+		QVERIFY2(run.run(), "the done snapshot never ended the job");
+
+		QCOMPARE(run.finishedSpy.count(), 1);
+		QCOMPARE(run.finishedSpy.at(0).at(0).toInt(), 1); // one track, not one per channel
+		QCOMPARE(run.failedSpy.count(), 0);
+
+		const auto& tracks = song->tracks();
+		QCOMPARE(static_cast<int>(tracks.size()),
+			static_cast<int>(before.tracks.size()) + 1);
+		QCOMPARE(static_cast<int>(Engine::mixer()->numChannels()),
+			before.channelCount + 1);
+		Track* added = tracks[before.tracks.size()];
+		QCOMPARE(added->numOfClips(), 1);
+		const auto expected = std::vector<NoteTicks>{
+			{0, 12, 60, 71}, {17, 12, 64, 71}, {43, 12, 71, 71}};
+		const auto mismatch = noteMismatch(added, expected);
+		QVERIFY2(mismatch.isEmpty(), mismatch.constData());
+		qDebug().noquote() << QStringLiteral("the channels 0, 5 and 11 of %1 all "
+			"landed in the one clip of the track \"%2\" as%3")
+			.arg(midiFile, added->name()).arg(describe(clipNotes(added)));
+	}
+
+	// A second job adds a second full set: its own track after the first one and
+	// its own new mixer channel, each named after its own audio file, and the
+	// track of the first job keeps its identity, its name and its clip.
+	void a_second_job_adds_a_second_track()
+	{
+		using namespace lmms;
+		using namespace lmms::ai;
+
+		QTemporaryDir dir;
+		QVERIFY(dir.isValid());
+		const QString midiFile = dir.path() + "/sidecar_output.mid";
+		QVERIFY(writeFile(midiFile, midiFileOf(threeNoteEvents())));
+
+		Song* song = Engine::getSong();
+		song->setTempo(144);
+		const auto before = snapshotSong(song);
+
+		DoneRun first(midiFile, "first take.wav");
+		QVERIFY(first.fake.ok());
+		QVERIFY2(first.run(), "the first done snapshot never ended the job");
+		QCOMPARE(first.finishedSpy.count(), 1);
+		QCOMPARE(first.finishedSpy.at(0).at(0).toInt(), 1);
+
+		const int afterFirst = static_cast<int>(song->tracks().size());
+		QCOMPARE(afterFirst, static_cast<int>(before.tracks.size()) + 1);
+		Track* firstTrack = song->tracks()[before.tracks.size()];
+		QCOMPARE(firstTrack->name(), QString("first take"));
+
+		DoneRun second(midiFile, "second take.wav");
+		QVERIFY(second.fake.ok());
+		QVERIFY2(second.run(), "the second done snapshot never ended the job");
+		QCOMPARE(second.finishedSpy.count(), 1);
+		QCOMPARE(second.finishedSpy.at(0).at(0).toInt(), 1);
+
+		const auto& tracks = song->tracks();
+		QCOMPARE(static_cast<int>(tracks.size()),
+			static_cast<int>(before.tracks.size()) + 2);
+		// the first job's track is still the very same object, still with its
+		// one clip, and the older tracks are untouched
+		for (std::size_t i = 0; i < before.tracks.size(); ++i)
+		{
+			QCOMPARE(tracks[i], before.tracks[i]);
+			QCOMPARE(tracks[i]->numOfClips(), before.clipsPerTrack[i]);
+		}
+		QCOMPARE(tracks[before.tracks.size()], firstTrack);
+		QCOMPARE(firstTrack->numOfClips(), 1);
+		QCOMPARE(firstTrack->name(), QString("first take"));
+
+		Track* secondTrack = tracks[afterFirst];
+		QCOMPARE(secondTrack->name(), QString("second take"));
+		QCOMPARE(secondTrack->numOfClips(), 1);
+		// each job got its own new channel, at the end of the list, named for it
+		QCOMPARE(static_cast<int>(Engine::mixer()->numChannels()),
+			before.channelCount + 2);
+		QCOMPARE(static_cast<InstrumentTrack*>(firstTrack)->mixerChannelModel()->value(),
+			before.channelCount);
+		QCOMPARE(static_cast<InstrumentTrack*>(secondTrack)->mixerChannelModel()->value(),
+			before.channelCount + 1);
+		QCOMPARE(Engine::mixer()->mixerChannel(before.channelCount)->m_name,
+			QString("first take"));
+		QCOMPARE(Engine::mixer()->mixerChannel(before.channelCount + 1)->m_name,
+			QString("second take"));
+		const auto expected = std::vector<NoteTicks>{
+			{0, 12, 60, 71}, {17, 12, 64, 71}, {43, 12, 71, 71}};
+		QVERIFY2(noteMismatch(firstTrack, expected).isEmpty(),
+			noteMismatch(firstTrack, expected).constData());
+		QVERIFY2(noteMismatch(secondTrack, expected).isEmpty(),
+			noteMismatch(secondTrack, expected).constData());
+		qDebug().noquote() << QStringLiteral("two jobs gave the tracks \"%1\" and "
+			"\"%2\" on channels %3 and %4").arg(firstTrack->name(),
+			secondTrack->name()).arg(before.channelCount)
+			.arg(before.channelCount + 1);
+	}
+
+	// The track is named after the audio file the constructor was given, exactly
+	// as baseName() cuts it: "take 03.wav" is "take 03" and "take.02.wav" is
+	// "take" - the cut is at the FIRST dot - while ".hidden.wav", a path whose
+	// last component ends in "/" and an empty path have no usable base name at
+	// all and get the name "transcription", which the importer accepts.
+	void the_track_name_comes_from_the_audio_file()
+	{
+		using namespace lmms;
+		using namespace lmms::ai;
+
+		QTemporaryDir dir;
+		QVERIFY(dir.isValid());
+		// One note, so the clip proves nothing about the name; a .mid whose name
+		// differs from every expected track name.
+		const QString midiFile = dir.path() + "/sidecar_output.mid";
+		QVERIFY(writeFile(midiFile, midiFileOf(oneNoteEvents())));
+
+		Song* song = Engine::getSong();
+		song->setTempo(120);
+
+		struct Case
+		{
+			QString audioFile;
+			QString expectedName;
+		};
+		const QList<Case> cases = {
+			{"/j/take 03.wav", "take 03"},
+			{"take.02.wav", "take"},
+			{".hidden.wav", "transcription"},
+			{"/j/sub dir/", "transcription"},
+			{QString(), "transcription"},
+		};
+		for (const Case& testCase : cases)
+		{
+			const auto before = snapshotSong(song);
+
+			DoneRun run(midiFile, testCase.audioFile);
+			QVERIFY(run.fake.ok());
+			QVERIFY2(run.run(), qPrintable(QStringLiteral("the audio file \"%1\" "
+				"never ended the job").arg(testCase.audioFile)));
+
+			QCOMPARE(run.finishedSpy.count(), 1);
+			QCOMPARE(run.finishedSpy.at(0).at(0).toInt(), 1);
+			QCOMPARE(run.failedSpy.count(), 0);
+
+			const auto& tracks = song->tracks();
+			QCOMPARE(static_cast<int>(tracks.size()),
+				static_cast<int>(before.tracks.size()) + 1);
+			Track* added = tracks[before.tracks.size()];
+			QCOMPARE(added->name(), testCase.expectedName);
+			QCOMPARE(static_cast<int>(Engine::mixer()->numChannels()),
+				before.channelCount + 1);
+			// the track's own new channel carries the same name
+			const int newChannel = before.channelCount;
+			QCOMPARE(static_cast<InstrumentTrack*>(added)
+				->mixerChannelModel()->value(), newChannel);
+			QCOMPARE(Engine::mixer()->mixerChannel(newChannel)->m_name,
+				testCase.expectedName);
+			// never the name of the MIDI file the sidecar wrote
+			QVERIFY(added->name() != QString("sidecar_output"));
+
+			qDebug().noquote() << QStringLiteral("the audio file \"%1\" named the "
+				"track and its channel \"%2\"").arg(testCase.audioFile,
+				added->name());
+		}
+	}
+
+	// A .mid the MIDI reader accepts but the importer of the song refuses: the
+	// job is over with the importer's message exactly as it is - not prefixed,
+	// not reworded - and nothing at all is in the song: no track, no channel, no
+	// clip, and the tempo untouched.
+	void a_midi_file_the_importer_refuses_fails_the_job()
+	{
+		using namespace lmms;
+		using namespace lmms::ai;
+
+		QTemporaryDir dir;
+		QVERIFY(dir.isValid());
+		const QString midiFile = dir.path() + "/far_away.mid";
+		// Division 1 and one note at tick 100000000: readMidiNotes() still takes
+		// that (50000000 seconds at its default tempo), addNoteTrack() does not.
+		QVERIFY(writeFile(midiFile, midiFileOf(farAwayNoteEvents(), 1)));
+		const QByteArray midiBefore = readFile(midiFile);
+
+		Song* song = Engine::getSong();
+		song->setTempo(120);
+		const auto before = snapshotSong(song);
+
+		DoneRun run(midiFile, "far away.wav");
+		QVERIFY(run.fake.ok());
+		QVERIFY2(run.run(), "the refused note list never ended the job");
+
+		QCOMPARE(run.finishedSpy.count(), 0);
+		QCOMPARE(run.failedSpy.count(), 1);
+		QCOMPARE(run.failedSpy.at(0).at(0).toString(),
+			QString("note 1 is too far into the song"));
+		QVERIFY(!run.job.running());
+		qDebug().noquote() << QStringLiteral("%1 ended with: %2").arg(midiFile)
+			.arg(run.failedSpy.at(0).at(0).toString());
+
+		// Nothing was added: not a track, not a clip, not a channel, and every
+		// track and channel that was there is still the same one.
+		const auto& tracks = song->tracks();
+		QCOMPARE(static_cast<int>(tracks.size()),
+			static_cast<int>(before.tracks.size()));
+		for (std::size_t i = 0; i < before.tracks.size(); ++i)
+		{
+			QCOMPARE(tracks[i], before.tracks[i]);
+			QCOMPARE(tracks[i]->numOfClips(), before.clipsPerTrack[i]);
+		}
+		QCOMPARE(static_cast<int>(Engine::mixer()->numChannels()),
+			before.channelCount);
+		for (int channel = 0; channel < before.channelCount; ++channel)
+		{
+			MixerChannel* old = Engine::mixer()->mixerChannel(channel);
+			QCOMPARE(old->m_name, before.channelNames[channel]);
+			QCOMPARE(old->m_volumeModel.value(), before.channelVolumes[channel]);
+		}
+		QCOMPARE(int(song->getTempo()), before.tempo);
+		QCOMPARE(readFile(midiFile), midiBefore);
+
+		// One terminal signal: nothing is asked or added afterwards either.
+		run.job.start();
+		pumpEventsFor(600);
+		QCOMPARE(run.fake.requestCount(), 2);
+		QCOMPARE(run.failedSpy.count(), 1);
+		QCOMPARE(static_cast<int>(song->tracks().size()),
+			static_cast<int>(before.tracks.size()));
 	}
 
 	// A start() from INSIDE the finished() slot: "was this job ever started"
 	// outlives running(), so that start() sends no submit and no second
-	// signal, and the same for a start() from inside a failed() slot.
+	// signal, adds no second track, and the same for a start() from inside a
+	// failed() slot, which adds nothing at all.
 	void start_from_inside_a_terminal_slot_sends_nothing()
 	{
 		using namespace lmms::ai;
@@ -849,15 +1388,18 @@ private slots:
 			QTemporaryDir dir;
 			QVERIFY(dir.isValid());
 			const QString midiFile = dir.path() + "/one.mid";
-			QVERIFY(writeFile(midiFile, midiFileOf(
-				hex("00 90 3C 5A 60 80 3C 40 00 FF 2F 00"))));
+			QVERIFY(writeFile(midiFile, midiFileOf(oneNoteEvents())));
+
+			lmms::Song* song = lmms::Engine::getSong();
+			const int tracksBefore = static_cast<int>(song->tracks().size());
+			const int channelsBefore = static_cast<int>(lmms::Engine::mixer()->numChannels());
 
 			FakeSidecar fake;
 			QVERIFY(fake.ok());
 			fake.enqueue({202, "{\"job_id\":\"j7\"}", true, 0});
 			fake.enqueue({200, doneSnapshot(midiFile), true, 0});
 
-			TranscribeJob job(fake.port(), "song.wav");
+			TranscribeJob job(fake.port(), "one note.wav");
 			job.setPollInterval(5);
 			QSignalSpy finishedSpy(&job, &TranscribeJob::finished);
 			QSignalSpy failedSpy(&job, &TranscribeJob::failed);
@@ -880,10 +1422,21 @@ private slots:
 			QVERIFY2(!runningInsideSlot,
 				"running() was still true when finished() was delivered");
 
+			// The track of this job is there, and the start() that ran from
+			// inside the finished() slot added no second one.
+			QCOMPARE(static_cast<int>(song->tracks().size()), tracksBefore + 1);
+			QCOMPARE(static_cast<int>(lmms::Engine::mixer()->numChannels()),
+				channelsBefore + 1);
+
 			pumpEventsFor(600);
 			QCOMPARE(fake.requestCount(), 2); // no submit from that start()
 			QCOMPARE(finishedSpy.count(), 1);
 			QVERIFY(!job.running());
+			QCOMPARE(static_cast<int>(song->tracks().size()), tracksBefore + 1);
+			QCOMPARE(static_cast<int>(lmms::Engine::mixer()->numChannels()),
+				channelsBefore + 1);
+			QCOMPARE(song->tracks()[tracksBefore]->name(), QString("one note"));
+			QCOMPARE(song->tracks()[tracksBefore]->numOfClips(), 1);
 		}
 	}
 
@@ -1042,7 +1595,8 @@ private slots:
 	}
 
 	// A MIDI file the transcriber wrote that holds not a single note is a
-	// stated outcome: finished(0), no failure, nothing added.
+	// stated outcome and not a failure: finished(0), no failed(), no new track,
+	// no new mixer channel and no clip - and the tempo is untouched.
 	void a_midi_file_without_notes_gives_finished_zero()
 	{
 		using namespace lmms;
@@ -1054,6 +1608,7 @@ private slots:
 		QVERIFY(writeFile(midiFile, midiFileOf(noNoteEvents())));
 
 		Song* song = Engine::getSong();
+		const auto before = snapshotSong(song);
 		const int tracksBefore = static_cast<int>(song->tracks().size());
 		const int channelsBefore = static_cast<int>(Engine::mixer()->numChannels());
 
@@ -1082,6 +1637,18 @@ private slots:
 		QCOMPARE(finishedSpy.count(), 1);
 		QCOMPARE(static_cast<int>(song->tracks().size()), tracksBefore);
 		QCOMPARE(static_cast<int>(Engine::mixer()->numChannels()), channelsBefore);
+		for (std::size_t i = 0; i < before.tracks.size(); ++i)
+		{
+			QCOMPARE(song->tracks()[i], before.tracks[i]);
+			QCOMPARE(song->tracks()[i]->numOfClips(), before.clipsPerTrack[i]);
+		}
+		for (int channel = 0; channel < before.channelCount; ++channel)
+		{
+			MixerChannel* old = Engine::mixer()->mixerChannel(channel);
+			QCOMPARE(old->m_name, before.channelNames[channel]);
+			QCOMPARE(old->m_volumeModel.value(), before.channelVolumes[channel]);
+		}
+		QCOMPARE(int(song->getTempo()), before.tempo);
 	}
 
 	// A progress a real sidecar could never send: the bounds are applied before
