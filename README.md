@@ -1,3 +1,9 @@
+## DhunZilla
+
+DhunZilla is an in-development fork of [LMMS](https://lmms.io/) that adds AI-assisted tools to the DAW, designed to run on your own machine. In development builds you can right-click an audio clip to split it into stem tracks or detect its tempo, and right-click a MIDI clip to detect its key and mark the scale in the piano roll. Audio to MIDI, sing or hum to instrument and noise removal are in progress or queued; generation tools and a session-aware copilot are planned. Stem splitting needs a separate AI sidecar service that is not yet included in this repository. See the [plan](dz/docs/PLAN.md) for the full feature list. The rest of this README is from upstream LMMS.
+
+---
+
 <div align="center">
 	<h1>
 	<img src="https://raw.githubusercontent.com/LMMS/artwork/master/Icon%20%26%20Mimetypes/lmms-64x64.svg" alt="LMMS Logo"><br>LMMS
