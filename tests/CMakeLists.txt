@@ -19,6 +19,7 @@ set(LMMS_TESTS
 	src/core/DetectTempoWindowTest.cpp
 	src/core/EstimateKeyFromAudioTest.cpp
 	src/core/EstimateKeyTest.cpp
+	src/core/EstimatePitchTrackTest.cpp
 	src/core/EstimateTempoTest.cpp
 	src/core/Loudness1770Test.cpp
 	src/core/MathTest.cpp
