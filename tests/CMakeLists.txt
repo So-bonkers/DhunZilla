@@ -29,6 +29,7 @@ set(LMMS_TESTS
 	src/core/ProjectDiffTest.cpp
 	src/core/ProjectSummaryTest.cpp
 	src/core/ProjectVersionTest.cpp
+	src/core/QuantizeMidiNotesTest.cpp
 	src/core/QuantizeNotesTest.cpp
 	src/core/RelativePathsTest.cpp
 	src/core/SampleTrackExportTest.cpp

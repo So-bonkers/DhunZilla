@@ -79,6 +79,7 @@ set(LMMS_SRCS
 	core/ProjectRenderer.cpp
 	core/ProjectSummary.cpp
 	core/ProjectVersion.cpp
+	core/QuantizeMidiNotes.cpp
 	core/QuantizeNotes.cpp
 	core/RemotePlugin.cpp
 	core/RenderManager.cpp
