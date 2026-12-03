@@ -26,6 +26,7 @@
 #include "EstimateKeyFromAudio.h"
 
 #include <fftw3.h>
+#include <samplerate.h>
 
 #include <algorithm>
 #include <array>
@@ -39,12 +40,20 @@ using lmms::f_cnt_t;
 using lmms::sample_t;
 using lmms::SampleFrame;
 
-// Analysis window in frames, with a half-window hop (50 % overlap). 8192 and
-// not BandEnergy's 2048 on purpose: at 44100 Hz a 2048-frame window has 21.5
-// Hz bins, which cannot tell 110 Hz from 116.5 Hz apart, while 8192 frames
-// give 5.38 Hz bins, which can. Kept local like BandEnergy's: fft_helpers'
-// window is a symmetric Hann with an amplitude gain, while this measurement
-// needs the periodic Hann and no gain.
+// The one and only sample rate anything below is measured at. Whatever rate the
+// caller's buffer has, the mono mix is resampled to this rate first, so every
+// frame count here is a count of analysed frames and every hertz below means
+// the same thing at every input rate: one bin is
+// analysisSampleRate / windowFrames = 5.38330078125 Hz wide, one window is
+// 8192 analysed frames (185.8 ms) and one hop 4096 of them (92.9 ms).
+constexpr auto analysisSampleRate = 44100;
+
+// Analysis window in analysed frames, with a half-window hop (50 % overlap).
+// 8192 and not BandEnergy's 2048 on purpose: a 2048-frame window at this rate
+// has 21.5 Hz bins, which cannot tell 110 Hz from 116.5 Hz apart, while 8192
+// analysed frames give 5.38 Hz bins, which can. Kept local like BandEnergy's:
+// fft_helpers' window is a symmetric Hann with an amplitude gain, while this
+// measurement needs the periodic Hann and no gain.
 constexpr auto windowFrames = 8192;
 constexpr auto hopFrames = 4096;
 // Bins of a real transform of windowFrames samples: DC through Nyquist.
@@ -66,15 +75,16 @@ sample_t finiteOrZero(sample_t value)
 }
 
 
-// The pitch class bin `bin` of a window of `sampleRate` Hz counts for, or -1
-// when it is counted nowhere. Bin `bin` stands for
-// `bin * sampleRate / windowFrames` Hz and is used when it lies inside the
-// analysed range; it counts for its nearest equal-tempered semitone under
-// A4 = 440 tuning. Every bin in the range has a positive semitone number, so
-// the remainder needs no sign fix.
-int pitchClassOfBin(int bin, int sampleRate)
+// The pitch class bin `bin` of an analysis window counts for, or -1 when it is
+// counted nowhere. Bin `bin` stands for
+// `bin * analysisSampleRate / windowFrames` Hz - a hertz value that never
+// depends on the caller's rate, which is the whole point of analysing at one
+// fixed rate - and is used when it lies inside the analysed range; it counts
+// for its nearest equal-tempered semitone under A4 = 440 tuning. Every bin in
+// the range has a positive semitone number, so the remainder needs no sign fix.
+int pitchClassOfBin(int bin)
 {
-	const auto hz = static_cast<double>(bin) * static_cast<double>(sampleRate)
+	const auto hz = static_cast<double>(bin) * static_cast<double>(analysisSampleRate)
 		/ static_cast<double>(windowFrames);
 
 	if (hz < lowestAnalysedHz || hz > highestAnalysedHz)
@@ -97,9 +107,12 @@ auto estimateKeyFromAudio(const SampleFrame* buffer, f_cnt_t frames, int sampleR
 {
 	// A refused request measures nothing and reports no chromagram, no notes
 	// and no key either. Which of these tests fires first is not observable.
+	// A sample rate below twice the top of the analysed range cannot carry that
+	// range at all, and this is decided here, before any work, so a refused
+	// request never touches the resampler.
 	if (buffer == nullptr
 		|| sampleRate <= 0
-		|| frames < static_cast<f_cnt_t>(windowFrames))
+		|| static_cast<double>(sampleRate) < 2.0 * highestAnalysedHz)
 	{
 		return std::nullopt;
 	}
@@ -108,11 +121,59 @@ auto estimateKeyFromAudio(const SampleFrame* buffer, f_cnt_t frames, int sampleR
 	analysis.sampleRate = sampleRate;
 	analysis.frames = frames;
 
-	// Only windows lying completely inside the buffer count: window m covers
-	// exactly the frames m * hopFrames ... m * hopFrames + windowFrames - 1.
-	// Nothing is ever zero-padded, clipped at the end of the buffer or slid
-	// back so that it ends at the last sample.
-	analysis.windows = (frames - static_cast<f_cnt_t>(windowFrames))
+	// The mono mix of the caller's buffer: both channels, a sample that is not
+	// finite counting as 0.0 per channel, averaged per channel sample in double
+	// before anything else happens to it.
+	auto mixed = std::vector<float>(static_cast<size_t>(frames));
+	for (f_cnt_t n = 0; n < frames; ++n)
+	{
+		const auto& frame = buffer[n];
+		const auto left = finiteOrZero(frame.left());
+		const auto right = finiteOrZero(frame.right());
+		const auto mix = (static_cast<double>(left) + static_cast<double>(right)) * 0.5;
+		mixed[n] = static_cast<float>(mix);
+	}
+
+	// The one fixed analysis rate: the mono mix is resampled to it with
+	// libsamplerate's best-quality sinc converter, in one call and mono (the
+	// mix is mono already), with end_of_input set so that the sinc filter
+	// flushes the samples it holds back - without that the last frames of the
+	// buffer simply never reach the transform, and the analysed frame count
+	// would come out short by the filter's own delay. That makes the whole
+	// buffer pass through the filter once per call, which is the price of
+	// flushing it; nothing here is micro-optimised.
+	auto analysed = std::vector<float>(static_cast<size_t>(std::ceil(
+		static_cast<double>(frames) * static_cast<double>(analysisSampleRate)
+		/ static_cast<double>(sampleRate))));
+
+	auto resampling = SRC_DATA{};
+	resampling.data_in = mixed.data();
+	resampling.input_frames = static_cast<long>(frames);
+	resampling.data_out = analysed.data();
+	resampling.output_frames = static_cast<long>(analysed.size());
+	resampling.src_ratio = static_cast<double>(analysisSampleRate)
+		/ static_cast<double>(sampleRate);
+	resampling.end_of_input = 1;
+
+	if (src_simple(&resampling, SRC_SINC_BEST_QUALITY, 1) != 0)
+	{
+		return std::nullopt;
+	}
+
+	// What the analysis sees, and the only frame count the window geometry
+	// below is measured in. A buffer that does not fill one analysis window at
+	// the analysis rate is refused - whatever rate it came in at.
+	const auto analysedFrames = static_cast<f_cnt_t>(resampling.output_frames_gen);
+	if (analysedFrames < static_cast<f_cnt_t>(windowFrames))
+	{
+		return std::nullopt;
+	}
+
+	// Only windows lying completely inside the analysed frames count: window m
+	// covers exactly the analysed frames m * hopFrames ... m * hopFrames +
+	// windowFrames - 1. Nothing is ever zero-padded, clipped at the end of the
+	// buffer or slid back so that it ends at the last sample.
+	analysis.windows = (analysedFrames - static_cast<f_cnt_t>(windowFrames))
 		/ static_cast<f_cnt_t>(hopFrames) + 1;
 
 	// Periodic Hann: w[n] = 0.5 - 0.5 * cos(2 * pi * n / 8192), no gain.
@@ -125,12 +186,13 @@ auto estimateKeyFromAudio(const SampleFrame* buffer, f_cnt_t frames, int sampleR
 	}
 
 	// Which pitch class every bin of a window counts for, decided once per
-	// call: the range and the semitone rounding are per bin number, so they
-	// depend on nothing but the sample rate.
+	// call: the range and the semitone rounding are per bin number, and at one
+	// fixed analysis rate a bin number is a fixed hertz value, so this map is
+	// the same for every caller - bins 11 through 194 inclusive are used.
 	auto classOfBin = std::vector<int>(binCount, -1);
 	for (int bin = 0; bin < binCount; ++bin)
 	{
-		classOfBin[bin] = pitchClassOfBin(bin, sampleRate);
+		classOfBin[bin] = pitchClassOfBin(bin);
 	}
 
 	auto real = static_cast<float*>(fftwf_alloc_real(windowFrames));
@@ -149,16 +211,12 @@ auto estimateKeyFromAudio(const SampleFrame* buffer, f_cnt_t frames, int sampleR
 	{
 		const auto start = window * static_cast<f_cnt_t>(hopFrames);
 
-		// The mono mix, averaged per channel sample in double before the
-		// transform - never the average of two separately-transformed
-		// channels' powers. A non-finite sample counts as 0.0 per channel,
-		// before that average.
+		// The analysed frames of this window, already the mono mix and already
+		// at the analysis rate, times the periodic Hann - never the average of
+		// two separately-transformed channels' powers.
 		for (int n = 0; n < windowFrames; ++n)
 		{
-			const auto& frame = buffer[start + n];
-			const auto left = finiteOrZero(frame.left());
-			const auto right = finiteOrZero(frame.right());
-			const auto mix = (static_cast<double>(left) + static_cast<double>(right)) * 0.5;
+			const auto mix = static_cast<double>(analysed[start + n]);
 			real[n] = static_cast<float>(mix * static_cast<double>(windowFunction[n]));
 		}
 
