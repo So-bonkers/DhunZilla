@@ -44,7 +44,7 @@ namespace ai {
 	\param port Port the sidecar listens on (1..65535); it is contacted on
 		127.0.0.1 only. This class never starts or stops a sidecar - the
 		caller owns it and hands its port over.
-	\param audioFile The file to transcribe, sent as the job's only parameter
+	\param audioFile The file to transcribe, sent as the job's parameter
 		"audio_path" exactly as given: a relative path stays relative. It also
 		gives the new track its name.
 	\param parent Usual QObject parent.
@@ -69,7 +69,10 @@ namespace ai {
 	with a relative "--jobs-dir" answers with relative paths and this class
 	does not guess which directory they are relative to. One job sends at most
 	one request at a time and ends with exactly one of finished() and
-	failed().
+	failed(). A job that was given a pitch range sends it in that params object
+	as well, as the object "opts" holding the numbers "min_hz" and "max_hz"; a
+	job that was not sends no "opts" at all, so the transcriber keeps its own
+	range.
 
 	What is already in the song keeps its place, its name and its clips, and
 	the tempo of the song is never touched. Everything runs on the thread that
@@ -94,6 +97,22 @@ public:
 	void setJobTimeout(int milliseconds);
 	int jobTimeout() const;
 
+	//! The pitch range the transcriber is asked to look in, in Hertz. The
+	//! submit of this job then carries it as the parameter object "opts" with
+	//! the two numbers "min_hz" and "max_hz" exactly as given here: nothing is
+	//! clamped, rounded, sorted or checked, and no pair is ever refused -
+	//! whether it makes musical sense is the transcriber's question. Every
+	//! call replaces the pair of the previous one, and the pair that counts is
+	//! the one stored when the submit is built, so a call that comes after
+	//! start() but before the submit still counts. Without any such call the
+	//! submit carries no "opts" parameter at all and the transcriber keeps its
+	//! own range. A range is only ever sent: it changes no state, no message
+	//! and nothing of the song, before or after the job is over.
+	void setPitchRange(double minHz, double maxHz);
+	//! True from the first setPitchRange() of this object on, for any two
+	//! values, and false for a job that was never given a range.
+	bool hasPitchRange() const;
+
 	//! Defers the submit of the job and keeps polling until it ends. A job
 	//! that was already started - running or over - is not started again.
 	void start();
@@ -117,6 +136,12 @@ private:
 	QString m_audioFile;
 	int m_pollIntervalMs;
 	int m_jobTimeoutMs;
+
+	//! The two bounds of the last setPitchRange() of this object, kept exactly
+	//! as they were given, and whether there was such a call at all.
+	double m_minHz;
+	double m_maxHz;
+	bool m_hasPitchRange;
 
 	bool m_started;
 	bool m_running;

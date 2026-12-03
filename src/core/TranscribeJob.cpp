@@ -71,6 +71,9 @@ TranscribeJob::TranscribeJob(int port, const QString& audioFile, QObject* parent
 	  m_audioFile(audioFile),
 	  m_pollIntervalMs(defaultPollIntervalMs),
 	  m_jobTimeoutMs(defaultJobTimeoutMs),
+	  m_minHz(0.0),
+	  m_maxHz(0.0),
+	  m_hasPitchRange(false),
 	  m_started(false),
 	  m_running(false)
 {
@@ -98,6 +101,25 @@ void TranscribeJob::setJobTimeout(int milliseconds)
 int TranscribeJob::jobTimeout() const
 {
 	return m_jobTimeoutMs;
+}
+
+void TranscribeJob::setPitchRange(double minHz, double maxHz)
+{
+	// Stored as given and read again only when the submit builds its params, so
+	// the last call before that is the one that counts - a call after start()
+	// but before the deferred submit included. No clamping, no sorting, no
+	// validating and nothing ever refused: the two numbers are the caller's,
+	// and whether they make musical sense is the transcriber's question.
+	m_minHz = minHz;
+	m_maxHz = maxHz;
+	m_hasPitchRange = true;
+}
+
+bool TranscribeJob::hasPitchRange() const
+{
+	// Only the absence of a call means "no range": 0.0, 0.0 is a range like any
+	// other, and a range changes nothing of the job - it is only ever sent.
+	return m_hasPitchRange;
 }
 
 void TranscribeJob::start()
@@ -132,6 +154,19 @@ void TranscribeJob::submit()
 	// file itself is never opened here.
 	QJsonObject params;
 	params.insert("audio_path", m_audioFile);
+	// A pitch range the caller set goes under "opts" as exactly the two numbers
+	// "min_hz" and "max_hz" it was given, and nothing else; with no call there
+	// is no "opts" key at all, not an empty one, so the sidecar keeps its own
+	// range. The bounds are JSON numbers, never strings, so a fraction such as
+	// 0.0625 keeps its value, and they stay nested here: nothing range-shaped
+	// goes into "params" itself or next to "backend", "task" and "params".
+	if (m_hasPitchRange)
+	{
+		QJsonObject opts;
+		opts.insert("min_hz", m_minHz);
+		opts.insert("max_hz", m_maxHz);
+		params.insert("opts", opts);
+	}
 
 	QString error;
 	// The id comes back through a local: submitJob() writes it only after its

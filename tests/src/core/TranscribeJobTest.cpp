@@ -2030,6 +2030,281 @@ private slots:
 		QCOMPARE(static_cast<int>(song->tracks().size()), tracksBefore);
 		QCOMPARE(static_cast<int>(Engine::mixer()->numChannels()), channelsBefore);
 	}
+
+	// A job that was never given a pitch range: hasPitchRange() is false before
+	// start(), false while the job runs and false once it is over, and the
+	// submit's "params" is exactly the audio path - no "opts" key at all, not an
+	// empty one and not one with zeros in it, so the transcriber keeps its own
+	// range. The body keeps its three keys, and the path is still the relative
+	// path as the constructor got it. The job itself behaves as before.
+	void no_pitch_range_call_sends_no_opts_key()
+	{
+		using namespace lmms::ai;
+
+		FakeSidecar fake;
+		QVERIFY(fake.ok());
+		fake.enqueue({202, "{\"job_id\":\"j7\"}", true, 0});
+		fake.enqueue({200, "{\"job_id\":\"j7\",\"state\":\"cancelled\"}",
+			true, 0});
+
+		const QString audioFile = "./sub dir/../song.wav";
+		TranscribeJob job(fake.port(), audioFile);
+		job.setPollInterval(20);
+		QSignalSpy progressSpy(&job, &TranscribeJob::progress);
+		QSignalSpy finishedSpy(&job, &TranscribeJob::finished);
+		QSignalSpy failedSpy(&job, &TranscribeJob::failed);
+
+		QVERIFY(!job.hasPitchRange());
+		QCOMPARE(fake.requestCount(), 0); // the constructor sent nothing
+
+		job.start();
+		QVERIFY(!job.hasPitchRange()); // start() decides nothing about a range
+		QVERIFY2(pumpUntil([&fake]() { return fake.requestCount() >= 2; }, 8000),
+			"the submit or the status request never arrived");
+		QVERIFY(!job.hasPitchRange()); // nothing of a range was ever asked for
+
+		// Read back as parsed JSON: Qt writes the keys sorted and 440.0 as 440,
+		// so the text of the request is not what is compared here.
+		const QJsonObject sent = sentBody(fake.request(0));
+		QVERIFY(sent.keys() == QStringList({"backend", "params", "task"}));
+		const QJsonObject params = sent.value("params").toObject();
+		QVERIFY(params.keys() == QStringList({"audio_path"}));
+		QVERIFY(!params.contains("opts"));
+		QCOMPARE(params.value("audio_path").toString(), audioFile);
+		qDebug().noquote() << QStringLiteral("no pitch range was asked for, the "
+			"submit body was: %1")
+			.arg(QString::fromUtf8(QJsonDocument(sent).toJson(QJsonDocument::Compact)));
+
+		// Nothing else about the job changed: one terminal signal, and nothing
+		// is asked again.
+		QVERIFY(!job.running());
+		QCOMPARE(progressSpy.count(), 0);
+		QCOMPARE(finishedSpy.count(), 0);
+		QCOMPARE(failedSpy.count(), 1);
+		QCOMPARE(failedSpy.at(0).at(0).toString(), QString("job j7 cancelled"));
+		pumpEventsFor(200);
+		QCOMPARE(fake.requestCount(), 2);
+	}
+
+	// One pitch range call before start(): the submit's "params" carries exactly
+	// two keys, "audio_path" and "opts", and "opts" is an object with exactly the
+	// two keys "min_hz" and "max_hz" as JSON numbers holding exactly the values
+	// that call was given. Nothing range-shaped is flat in "params" or at the top
+	// level of the body, and the audio path is still the path as given.
+	void the_pitch_range_arrives_in_opts_as_given()
+	{
+		using namespace lmms::ai;
+
+		FakeSidecar fake;
+		QVERIFY(fake.ok());
+		fake.enqueue({202, "{\"job_id\":\"j7\"}", true, 0});
+		fake.enqueue({200, "{\"job_id\":\"j7\",\"state\":\"cancelled\"}",
+			true, 0});
+
+		const QString audioFile = "./sub dir/../song.wav";
+		TranscribeJob job(fake.port(), audioFile);
+		job.setPollInterval(20);
+		QSignalSpy finishedSpy(&job, &TranscribeJob::finished);
+		QSignalSpy failedSpy(&job, &TranscribeJob::failed);
+
+		QVERIFY(!job.hasPitchRange());
+		job.setPitchRange(41.25, 7999.5);
+		QVERIFY(job.hasPitchRange());
+
+		job.start();
+		QVERIFY2(pumpUntil([&fake]() { return fake.requestCount() >= 2; }, 8000),
+			"the submit or the status request never arrived");
+
+		const QJsonObject sent = sentBody(fake.request(0));
+		QVERIFY(sent.keys() == QStringList({"backend", "params", "task"}));
+		// the range is nested, never flat next to backend, task and params
+		QVERIFY(!sent.contains("min_hz"));
+		QVERIFY(!sent.contains("max_hz"));
+		QVERIFY(!sent.contains("opts"));
+
+		const QJsonObject params = sent.value("params").toObject();
+		QVERIFY(params.keys() == QStringList({"audio_path", "opts"}));
+		QVERIFY(!params.contains("min_hz"));
+		QVERIFY(!params.contains("max_hz"));
+		QCOMPARE(params.value("audio_path").toString(), audioFile);
+
+		const QJsonValue optsValue = params.value("opts");
+		QVERIFY(optsValue.isObject());
+		const QJsonObject opts = optsValue.toObject();
+		QVERIFY(opts.keys() == QStringList({"max_hz", "min_hz"}));
+		QVERIFY(opts.value("min_hz").isDouble());
+		QVERIFY(opts.value("max_hz").isDouble());
+		QCOMPARE(opts.value("min_hz").toDouble(), 41.25);
+		QCOMPARE(opts.value("max_hz").toDouble(), 7999.5);
+		qDebug().noquote() << QStringLiteral("the range 41.25..7999.5 arrived "
+			"under params.opts as: %1")
+			.arg(QString::fromUtf8(QJsonDocument(opts).toJson(QJsonDocument::Compact)));
+
+		QVERIFY(!job.running());
+		QCOMPARE(finishedSpy.count(), 0);
+		QCOMPARE(failedSpy.count(), 1);
+		QCOMPARE(failedSpy.at(0).at(0).toString(), QString("job j7 cancelled"));
+		pumpEventsFor(200);
+		QCOMPARE(fake.requestCount(), 2);
+	}
+
+	// Several calls on one object: every call replaces the pair before it, and
+	// the pair that goes into the body is the one stored when the submit is
+	// built, not the one stored at the moment of a call - so a call that lands
+	// after start() while the deferred submit has not been sent yet is the pair
+	// that counts. Each object carries its own pair: a second job of the same
+	// sidecar sends its own range and neither one's range reaches the other.
+	void the_last_pitch_range_call_before_the_submit_wins()
+	{
+		using namespace lmms::ai;
+
+		FakeSidecar fake;
+		QVERIFY(fake.ok());
+		fake.enqueue({202, "{\"job_id\":\"j7\"}", true, 0});
+		fake.enqueue({200, "{\"job_id\":\"j7\",\"state\":\"cancelled\"}",
+			true, 0});
+		fake.enqueue({202, "{\"job_id\":\"j8\"}", true, 0});
+		fake.enqueue({200, "{\"job_id\":\"j8\",\"state\":\"cancelled\"}",
+			true, 0});
+
+		// The first object: two calls, the second one wins.
+		TranscribeJob job(fake.port(), "first take.wav");
+		job.setPollInterval(20);
+		QSignalSpy finishedSpy(&job, &TranscribeJob::finished);
+		QSignalSpy failedSpy(&job, &TranscribeJob::failed);
+		QVERIFY(!job.hasPitchRange());
+		job.setPitchRange(50.0, 6000.0);
+		job.setPitchRange(100.5, 200.25);
+		QVERIFY(job.hasPitchRange());
+
+		job.start();
+		QVERIFY2(pumpUntil([&fake]() { return fake.requestCount() >= 2; }, 8000),
+			"the first submit or its status request never arrived");
+
+		const QByteArray firstRequest = fake.request(0);
+		const QJsonObject firstParams = sentBody(firstRequest).value("params").toObject();
+		QVERIFY(firstParams.keys() == QStringList({"audio_path", "opts"}));
+		const QJsonObject firstOpts = firstParams.value("opts").toObject();
+		QVERIFY(firstOpts.keys() == QStringList({"max_hz", "min_hz"}));
+		QCOMPARE(firstOpts.value("min_hz").toDouble(), 100.5);
+		QCOMPARE(firstOpts.value("max_hz").toDouble(), 200.25);
+		// Neither number of the replaced pair is anywhere in that body.
+		QVERIFY(!firstRequest.contains("\"min_hz\":50"));
+		QVERIFY(!firstRequest.contains("\"max_hz\":6000"));
+		QCOMPARE(finishedSpy.count(), 0);
+		QCOMPARE(failedSpy.count(), 1);
+		QCOMPARE(failedSpy.at(0).at(0).toString(), QString("job j7 cancelled"));
+		qDebug().noquote() << QStringLiteral("two calls, the body of the first "
+			"job was: %1").arg(QString::fromUtf8(firstRequest.mid(
+			firstRequest.indexOf("\r\n\r\n") + 4)));
+
+		// The second object: its range arrives after start() and before the
+		// event loop gets to the submit, and it is that pair that is sent.
+		TranscribeJob other(fake.port(), "second take.wav");
+		other.setPollInterval(20);
+		QSignalSpy otherFinishedSpy(&other, &TranscribeJob::finished);
+		QSignalSpy otherFailedSpy(&other, &TranscribeJob::failed);
+		QVERIFY(!other.hasPitchRange());
+		other.start();
+		QCOMPARE(fake.requestCount(), 2); // this job's submit has not run yet
+		other.setPitchRange(1000.25, 2000.75);
+		QVERIFY(other.hasPitchRange());
+		QVERIFY2(pumpUntil([&fake]() { return fake.requestCount() >= 4; }, 8000),
+			"the second submit or its status request never arrived");
+
+		const QByteArray secondRequest = fake.request(2);
+		const QJsonObject secondParams = sentBody(secondRequest).value("params").toObject();
+		QVERIFY(secondParams.keys() == QStringList({"audio_path", "opts"}));
+		QCOMPARE(secondParams.value("audio_path").toString(),
+			QString("second take.wav"));
+		const QJsonObject secondOpts = secondParams.value("opts").toObject();
+		QVERIFY(secondOpts.keys() == QStringList({"max_hz", "min_hz"}));
+		QCOMPARE(secondOpts.value("min_hz").toDouble(), 1000.25);
+		QCOMPARE(secondOpts.value("max_hz").toDouble(), 2000.75);
+		// The first job's pair stayed out of this body.
+		QVERIFY(!secondRequest.contains("\"min_hz\":100.5"));
+		QVERIFY(!secondRequest.contains("\"max_hz\":200.25"));
+		QCOMPARE(otherFinishedSpy.count(), 0);
+		QCOMPARE(otherFailedSpy.count(), 1);
+		QCOMPARE(otherFailedSpy.at(0).at(0).toString(), QString("job j8 cancelled"));
+		qDebug().noquote() << QStringLiteral("a range set after start() sent the "
+			"body: %1").arg(QString::fromUtf8(secondRequest.mid(
+			secondRequest.indexOf("\r\n\r\n") + 4)));
+
+		pumpEventsFor(200);
+		QCOMPARE(fake.requestCount(), 4); // two requests per job, no more
+		QVERIFY(!job.running());
+		QVERIFY(!other.running());
+	}
+
+	// Every pair of doubles is stored and sent as given: 0.0 and 0.0 really do
+	// send an "opts" object - only the absence of a call means no range - a min
+	// above the max is not sorted or swapped, equal bounds stay equal, a negative
+	// bound goes out as it is, and a fraction next to a whole number keeps both
+	// of its values as JSON numbers. One job per pair, hasPitchRange() true in
+	// every case, and each job ends with a terminal snapshot.
+	void any_two_numbers_are_sent_as_given()
+	{
+		using namespace lmms::ai;
+
+		struct Case
+		{
+			double minHz;
+			double maxHz;
+		};
+		const QList<Case> cases = {
+			{0.0, 0.0},         // 0 does not mean "no range"
+			{7999.5, 41.25},    // reversed: not sorted, not swapped
+			{-5.25, 0.0},       // a negative bound
+			{440.0, 440.0},     // equal bounds
+			{0.0625, 20000.0},  // a fraction and a whole number
+		};
+		for (const Case& testCase : cases)
+		{
+			FakeSidecar fake;
+			QVERIFY(fake.ok());
+			fake.enqueue({202, "{\"job_id\":\"j7\"}", true, 0});
+			fake.enqueue({200, "{\"job_id\":\"j7\",\"state\":\"cancelled\"}",
+				true, 0});
+
+			TranscribeJob job(fake.port(), "song.wav");
+			job.setPollInterval(20);
+			QSignalSpy finishedSpy(&job, &TranscribeJob::finished);
+			QSignalSpy failedSpy(&job, &TranscribeJob::failed);
+
+			QVERIFY(!job.hasPitchRange());
+			job.setPitchRange(testCase.minHz, testCase.maxHz);
+			QVERIFY(job.hasPitchRange());
+
+			job.start();
+			QVERIFY2(pumpUntil([&fake]() { return fake.requestCount() >= 2; },
+				8000), "the submit or the status request never arrived");
+
+			const QJsonObject sent = sentBody(fake.request(0));
+			const QJsonObject params = sent.value("params").toObject();
+			QVERIFY(params.keys() == QStringList({"audio_path", "opts"}));
+			const QJsonValue optsValue = params.value("opts");
+			QVERIFY(optsValue.isObject());
+			const QJsonObject opts = optsValue.toObject();
+			QVERIFY(opts.keys() == QStringList({"max_hz", "min_hz"}));
+			// numbers, never strings, and 0.0625 must not become 0
+			QVERIFY(opts.value("min_hz").isDouble());
+			QVERIFY(opts.value("max_hz").isDouble());
+			QCOMPARE(opts.value("min_hz").toDouble(), testCase.minHz);
+			QCOMPARE(opts.value("max_hz").toDouble(), testCase.maxHz);
+			qDebug().noquote() << QStringLiteral("the pair %1 / %2 reached the "
+				"sidecar as: %3").arg(testCase.minHz).arg(testCase.maxHz)
+				.arg(QString::fromUtf8(QJsonDocument(sent)
+					.toJson(QJsonDocument::Compact)));
+
+			QVERIFY(!job.running());
+			QCOMPARE(finishedSpy.count(), 0);
+			QCOMPARE(failedSpy.count(), 1);
+			QCOMPARE(failedSpy.at(0).at(0).toString(), QString("job j7 cancelled"));
+			pumpEventsFor(200);
+			QCOMPARE(fake.requestCount(), 2);
+		}
+	}
 };
 
 QTEST_GUILESS_MAIN(TranscribeJobTest)
