@@ -28,6 +28,7 @@ set(LMMS_TESTS
 	src/core/MidiFileReaderTest.cpp
 	src/core/MixerCreateChannelTest.cpp
 	src/core/NoteImportTest.cpp
+	src/core/NotesFromPitchTrackTest.cpp
 	src/core/ProjectDiffTest.cpp
 	src/core/ProjectSummaryTest.cpp
 	src/core/ProjectVersionTest.cpp

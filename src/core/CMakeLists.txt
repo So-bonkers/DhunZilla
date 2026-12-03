@@ -62,6 +62,7 @@ set(LMMS_SRCS
 	core/Note.cpp
 	core/NoteImport.cpp
 	core/NotePlayHandle.cpp
+	core/NotesFromPitchTrack.cpp
 	core/Oscillator.cpp
 	core/PathUtil.cpp
 	core/PatternClip.cpp
