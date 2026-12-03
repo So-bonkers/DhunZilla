@@ -35,6 +35,7 @@
 #include "FileDialog.h"
 #include "GuiApplication.h"
 #include "AutomationEditor.h"
+#include "DetectSampleKeyWindow.h"
 #include "DetectTempoWindow.h"
 #include "embed.h"
 #include "FontHelper.h"
@@ -180,6 +181,10 @@ void SampleClipView::constructContextMenu(QMenu* cm)
 	cm->addSeparator();
 
 	DetectTempoWindow::addDetectTempoAction(cm, m_clip, this);
+
+	cm->addSeparator();
+
+	DetectSampleKeyWindow::addDetectKeyAction(cm, m_clip, this);
 }
 
 

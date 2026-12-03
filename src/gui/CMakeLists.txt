@@ -10,6 +10,7 @@ SET(LMMS_SRCS
 	gui/ControllerRackView.cpp
 	gui/ControllerView.cpp
 	gui/Controls.cpp
+	gui/DetectSampleKeyWindow.cpp
 	gui/DetectTempoWindow.cpp
 	gui/EffectControlDialog.cpp
 	gui/EffectRackView.cpp
