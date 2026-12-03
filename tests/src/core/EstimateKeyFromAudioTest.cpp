@@ -565,6 +565,67 @@ std::vector<SampleFrame> musicLike(const MusicFixture& fixture)
 	return buffer;
 }
 
+// The five rates the cross-rate tests sweep, in the order they are swept.
+const int crossRates[5] = {22050, 44100, 48000, 96000, 192000};
+
+// The four rates of the fixed-bin test: 22050 Hz is the lowest rate a caller
+// realistically brings, 96000 Hz the highest measured here.
+const int fourRates[4] = {22050, 44100, 48000, 96000};
+
+// Measured: the smallest input frame count whose analysed frames are one whole
+// 8192-frame analysis window.
+const struct
+{
+	int sampleRate;
+	f_cnt_t oneWindowFrames;
+}
+windowStart[5] = {
+	{22050, 4096}, {44100, 8192}, {48000, 8917}, {96000, 17833}, {192000, 35666},
+};
+
+// The one-window frame count of `sampleRate` from that table, or -1 when the
+// rate is not in it.
+f_cnt_t oneWindowFramesAt(int sampleRate)
+{
+	for (const auto& row : windowStart)
+	{
+		if (row.sampleRate == sampleRate)
+		{
+			return row.oneWindowFrames;
+		}
+	}
+	return -1;
+}
+
+// A weight pinned to an absolute tolerance: the cross-rate pins are stated to
+// 1e-6, while weightOk()'s relative 1e-5 would give a 2e-4 band on a weight of
+// 20 windows.
+QString absoluteWeightMismatch(const ChromaAnalysis& analysis, int pitchClass,
+	double expected, double absoluteTolerance)
+{
+	const auto actual = analysis.pitchClassWeight[pitchClass];
+	if (std::fabs(actual - expected) <= absoluteTolerance)
+	{
+		return {};
+	}
+	return QString("expected pitch class %1 to be %2 within %3 absolute, got %4; ")
+		.arg(pitchClass).arg(expected, 0, 'f', 10)
+		.arg(absoluteTolerance, 0, 'e', 3).arg(actual, 0, 'f', 10);
+}
+
+// The music fixture scaled to `sampleRate`, keeping its shape in seconds:
+// chordFrames = sampleRate / 2, leadingSilence = sampleRate / 4,
+// loudChordFrames = sampleRate / 10.
+MusicFixture musicAtRate(int sampleRate)
+{
+	auto fixture = MusicFixture{};
+	fixture.sampleRate = sampleRate;
+	fixture.chordFrames = sampleRate / 2;
+	fixture.leadingSilence = sampleRate / 4;
+	fixture.loudChordFrames = sampleRate / 10;
+	return fixture;
+}
+
 } // namespace
 
 
@@ -1654,6 +1715,368 @@ private slots:
 		}
 		QVERIFY2(named >= 19, qPrintable(QString("only %1 of 24 fixtures named their own key: %2")
 			.arg(named).arg(misses)));
+	}
+
+	// The cross-rate half of the fixed analysis rate: the very same two seconds of
+	// the bin-82 tone (441.430664 Hz, the bin nearest the 440 Hz reference) at
+	// amplitude 0.5, generated at each of the five swept rates, is always 20
+	// windows of analysed frames - never the 10 a window counted in the caller's
+	// frames would give at 22050 Hz - always 19.9999966 of pitch class 9 with the
+	// other eleven at 0 within 1e-6, always A major at 0.6845 over 0.6842. The
+	// echoed `sampleRate` and `frames` stay in the caller's own units.
+	void the_analysis_runs_at_one_fixed_rate()
+	{
+		for (const int sampleRate : crossRates)
+		{
+			const auto buffer = binTone(2 * sampleRate, sampleRate, 82, 0.5);
+			const auto result = analyse(buffer, sampleRate);
+			const QString context = QString("%1 Hz: ").arg(sampleRate);
+			QVERIFY2(result != std::nullopt, qPrintable(context + "two seconds refused"));
+
+			QCOMPARE(result->sampleRate, sampleRate);
+			QCOMPARE(result->frames, static_cast<f_cnt_t>(buffer.size()));
+			QCOMPARE(result->windows, static_cast<f_cnt_t>(20));
+
+			// Twenty windows of weight, wherever the buffer came from.
+			QVERIFY2(sumMismatch(*result, 20.0).isEmpty(),
+				qPrintable(context + sumMismatch(*result, 20.0)));
+
+			// The loaded class, pinned to 1e-6 absolute in the call itself -
+			// weightOk()'s relative 1e-5 would let a weight of 20 sit 2e-4 off.
+			QVERIFY2(absoluteWeightMismatch(*result, 9, 19.9999966, 1e-6).isEmpty(),
+				qPrintable(context + keyAndRunnerUp(*result)
+					+ absoluteWeightMismatch(*result, 9, 19.9999966, 1e-6)));
+
+			// The other eleven classes of the same twelve hold nothing at all,
+			// to that same 1e-6 and not to weightOk()'s relative band.
+			for (int pitchClass = 0; pitchClass < 12; ++pitchClass)
+			{
+				if (pitchClass == 9)
+				{
+					continue;
+				}
+				QVERIFY2(absoluteWeightMismatch(*result, pitchClass, 0.0, 1e-6).isEmpty(),
+					qPrintable(context + keyAndRunnerUp(*result)
+						+ absoluteWeightMismatch(*result, pitchClass, 0.0, 1e-6)));
+			}
+
+			QVERIFY2(keyMismatch(*result, 9, KeyMode::Major).isEmpty(),
+				qPrintable(context + keyMismatch(*result, 9, KeyMode::Major)
+					+ keyAndRunnerUp(*result)));
+			QVERIFY2(scoreMismatch(*result, 0.6845, 0.6842).isEmpty(),
+				qPrintable(context + scoreMismatch(*result, 0.6845, 0.6842)
+					+ keyAndRunnerUp(*result)));
+			QVERIFY2(lengthMismatches(*result).isEmpty(),
+				qPrintable(context + lengthMismatches(*result)));
+			QVERIFY(allFinite(*result));
+		}
+	}
+
+	// One window is 8192 analysed frames, so the input frame count that first
+	// gives one window is the rate's own: 4096 at 22050 Hz, 35666 at 192000 Hz.
+	// One frame less is refused. Over that, `windows` counts the windows fitting
+	// into the analysed frames with a 4096-analysed-frame hop and never takes a
+	// partial tail: the last window still inside the analysed frames counts, the
+	// one that would run past them does not, at either end of both ranges here.
+	// `frames` keeps echoing the caller's count throughout.
+	void windows_are_counted_in_analysed_frames()
+	{
+		for (const auto& row : windowStart)
+		{
+			const QString context = QString("%1 Hz: ").arg(row.sampleRate);
+
+			const auto tooShort = binTone(row.oneWindowFrames - 1, row.sampleRate, 82, 0.5);
+			QVERIFY2(analyse(tooShort, row.sampleRate) == std::nullopt,
+				qPrintable(context + QString("%1 frames fill no window and must be refused")
+					.arg(row.oneWindowFrames - 1)));
+
+			const auto buffer = binTone(row.oneWindowFrames, row.sampleRate, 82, 0.5);
+			const auto result = analyse(buffer, row.sampleRate);
+			QVERIFY2(result != std::nullopt,
+				qPrintable(context + QString("%1 frames must give one window")
+					.arg(row.oneWindowFrames)));
+			QCOMPARE(result->windows, static_cast<f_cnt_t>(1));
+			QCOMPARE(result->frames, static_cast<f_cnt_t>(buffer.size()));
+			QVERIFY2(sumMismatch(*result, 1.0).isEmpty(),
+				qPrintable(context + sumMismatch(*result, 1.0)));
+		}
+
+		// Both ends of both ranges: the last frame count that still fits the same
+		// number of windows, and the first one that adds another - at 44100 Hz,
+		// where analysed frames and input frames are the same count, and at
+		// 22050 Hz, where every input frame is two analysed frames.
+		const struct
+		{
+			int sampleRate;
+			f_cnt_t frames;
+			f_cnt_t windows;
+		}
+		tail[] = {
+			{44100, 16383, 2}, {44100, 16384, 3}, {44100, 16385, 3}, {44100, 20479, 3},
+			{44100, 20480, 4}, {22050, 8191, 2}, {22050, 8192, 3}, {22050, 8193, 3},
+		};
+		for (const auto& row : tail)
+		{
+			const auto buffer = binTone(row.frames, row.sampleRate, 82, 0.5);
+			const auto result = analyse(buffer, row.sampleRate);
+			const QString context = QString("%1 Hz, %2 frames: ")
+				.arg(row.sampleRate).arg(row.frames);
+			QVERIFY2(result != std::nullopt, qPrintable(context + "refused"));
+			QCOMPARE(result->windows, row.windows);
+			QCOMPARE(result->frames, row.frames);
+			QVERIFY2(sumMismatch(*result, static_cast<double>(row.windows)).isEmpty(),
+				qPrintable(context + sumMismatch(*result, static_cast<double>(row.windows))));
+		}
+	}
+
+	// The bins of the transform never move with the caller's rate: bin 11 is
+	// 11 * 44100 / 8192 = 59.216309 Hz and bin 194 is
+	// 194 * 44100 / 8192 = 1044.360352 Hz at 22050 Hz just as at 96000 Hz, the
+	// band's two edges on the fixed 5.38330078125 Hz grid. Bin 11 therefore holds
+	// 2/3 of its window on its own class 10 and 1/3 on class 0 - its lower Hann
+	// neighbour, bin 10 at 53.833008 Hz, is outside the band and is summed
+	// nowhere - and bin 194 holds the whole window on class 0, both within 1e-6
+	// of the pin, with nothing else reaching 1e-6. A# major at 0.6355 over
+	// 0.6126 and C major at 0.6845 over 0.6842 follow from those weights alone.
+	void the_bins_do_not_move_with_the_sample_rate()
+	{
+		for (const int sampleRate : fourRates)
+		{
+			const auto frames = oneWindowFramesAt(sampleRate);
+			const QString context = QString("%1 Hz, %2 frames: ").arg(sampleRate).arg(frames);
+
+			// The bottom edge of the band: one window, two loaded classes.
+			const auto lowResult = analyse(binTone(frames, sampleRate, 11, 0.5), sampleRate);
+			QVERIFY2(lowResult != std::nullopt, qPrintable(context + "bin 11 refused"));
+			QCOMPARE(lowResult->windows, static_cast<f_cnt_t>(1));
+			QVERIFY2(sumMismatch(*lowResult, 1.0).isEmpty(),
+				qPrintable(context + sumMismatch(*lowResult, 1.0)));
+			QVERIFY2(absoluteWeightMismatch(*lowResult, 10, 2.0 / 3.0, 1e-6).isEmpty(),
+				qPrintable(context + keyAndRunnerUp(*lowResult)
+					+ absoluteWeightMismatch(*lowResult, 10, 2.0 / 3.0, 1e-6)));
+			QVERIFY2(absoluteWeightMismatch(*lowResult, 0, 1.0 / 3.0, 1e-6).isEmpty(),
+				qPrintable(context + keyAndRunnerUp(*lowResult)
+					+ absoluteWeightMismatch(*lowResult, 0, 1.0 / 3.0, 1e-6)));
+			for (int pitchClass = 0; pitchClass < 12; ++pitchClass)
+			{
+				if (pitchClass == 10 || pitchClass == 0)
+				{
+					continue;
+				}
+				QVERIFY2(absoluteWeightMismatch(*lowResult, pitchClass, 0.0, 1e-6).isEmpty(),
+					qPrintable(context + keyAndRunnerUp(*lowResult)
+						+ absoluteWeightMismatch(*lowResult, pitchClass, 0.0, 1e-6)));
+			}
+			QVERIFY2(keyMismatch(*lowResult, 10, KeyMode::Major).isEmpty(),
+				qPrintable(context + keyMismatch(*lowResult, 10, KeyMode::Major)
+					+ keyAndRunnerUp(*lowResult)));
+			QVERIFY2(scoreMismatch(*lowResult, 0.6355, 0.6126).isEmpty(),
+				qPrintable(context + scoreMismatch(*lowResult, 0.6355, 0.6126)
+					+ keyAndRunnerUp(*lowResult)));
+
+			// The top edge of the band: one window, one loaded class.
+			const auto highResult = analyse(binTone(frames, sampleRate, 194, 0.5), sampleRate);
+			QVERIFY2(highResult != std::nullopt, qPrintable(context + "bin 194 refused"));
+			QCOMPARE(highResult->windows, static_cast<f_cnt_t>(1));
+			QVERIFY2(sumMismatch(*highResult, 1.0).isEmpty(),
+				qPrintable(context + sumMismatch(*highResult, 1.0)));
+			QVERIFY2(absoluteWeightMismatch(*highResult, 0, 1.0, 1e-6).isEmpty(),
+				qPrintable(context + keyAndRunnerUp(*highResult)
+					+ absoluteWeightMismatch(*highResult, 0, 1.0, 1e-6)));
+			for (int pitchClass = 0; pitchClass < 12; ++pitchClass)
+			{
+				if (pitchClass == 0)
+				{
+					continue;
+				}
+				QVERIFY2(absoluteWeightMismatch(*highResult, pitchClass, 0.0, 1e-6).isEmpty(),
+					qPrintable(context + keyAndRunnerUp(*highResult)
+						+ absoluteWeightMismatch(*highResult, pitchClass, 0.0, 1e-6)));
+			}
+			QVERIFY2(keyMismatch(*highResult, 0, KeyMode::Major).isEmpty(),
+				qPrintable(context + keyMismatch(*highResult, 0, KeyMode::Major)
+					+ keyAndRunnerUp(*highResult)));
+			QVERIFY2(scoreMismatch(*highResult, 0.6845, 0.6842).isEmpty(),
+				qPrintable(context + scoreMismatch(*highResult, 0.6845, 0.6842)
+					+ keyAndRunnerUp(*highResult)));
+		}
+	}
+
+	// The claim the fixed rate exists for, on the two musical fixtures: the same
+	// piece, generated at each swept rate with its shape kept in seconds - the
+	// chord fixture half a second per chord, the music fixture through
+	// musicAtRate() - answers with the same key, the same winner and the same
+	// runner-up, and with the same window count and the same weight sum. The
+	// music fixture weighs 40 windows although it has 41: it starts with a
+	// quarter second of silence, and the one window that heard nothing adds
+	// nothing, at every rate. The score bands are 1e-2 and not the file's 1e-4,
+	// because these fixtures are generated at the swept rate - the music
+	// runner-up really does move by 0.0018 between 22050 Hz and 192000 Hz. The
+	// twelve weights are deliberately not pinned here: one weight of the chord
+	// fixture moves by up to 0.05 over the sweep while the sums and the key do
+	// not move at all.
+	void the_same_sound_at_every_sample_rate_gives_the_same_key()
+	{
+		// The 44100 Hz answer every swept rate is compared against.
+		const auto chordReference = analyse(chordProgression({"A major", 9, KeyMode::Major,
+			44100, 0.05, 22050, majorProgramme}), 44100);
+		const auto musicReference = analyse(musicLike(musicAtRate(44100)), 44100);
+		QVERIFY(chordReference != std::nullopt && musicReference != std::nullopt);
+
+		for (const int sampleRate : crossRates)
+		{
+			const QString context = QString("%1 Hz: ").arg(sampleRate);
+
+			const auto chordBuffer = chordProgression({"A major", 9, KeyMode::Major,
+				sampleRate, 0.05, sampleRate / 2, majorProgramme});
+			const auto chord = analyse(chordBuffer, sampleRate);
+			QVERIFY2(chord != std::nullopt, qPrintable(context + "the chord fixture refused"));
+
+			QCOMPARE(chord->windows, static_cast<f_cnt_t>(20));
+			QVERIFY2(std::fabs(weightSum(*chord) - 20.0) <= 20.0 * 1e-6,
+				qPrintable(context + QString("expected a weight sum of 20.0, got %1")
+					.arg(weightSum(*chord), 0, 'f', 4)));
+			QVERIFY2(chord->key.tonic == 9 && chord->key.mode == KeyMode::Major
+				&& chord->key.runnerUpTonic == 4 && chord->key.runnerUpMode == KeyMode::Major,
+				qPrintable(context + "expected A major over F major, got "
+					+ keyAndRunnerUp(*chord)));
+			QVERIFY2(std::fabs(chord->key.score - 0.9474) <= 1e-2
+				&& std::fabs(chord->key.runnerUpScore - 0.7840) <= 1e-2,
+				qPrintable(context + QString("expected 0.9474 over 0.7840, got %1 over %2")
+					.arg(chord->key.score, 0, 'f', 4).arg(chord->key.runnerUpScore, 0, 'f', 4)));
+			QVERIFY2(chord->key.tonic == chordReference->key.tonic
+				&& chord->key.mode == chordReference->key.mode
+				&& chord->key.runnerUpTonic == chordReference->key.runnerUpTonic
+				&& chord->key.runnerUpMode == chordReference->key.runnerUpMode
+				&& std::fabs(chord->key.score - chordReference->key.score) <= 1e-2
+				&& std::fabs(chord->key.runnerUpScore - chordReference->key.runnerUpScore) <= 1e-2,
+				qPrintable(context + "the chord key moved with the rate: "
+					+ keyAndRunnerUp(*chord) + keyAndRunnerUp(*chordReference)));
+			QVERIFY2(lengthMismatches(*chord).isEmpty(),
+				qPrintable(context + lengthMismatches(*chord)));
+			QVERIFY(allFinite(*chord));
+
+			const auto musicBuffer = musicLike(musicAtRate(sampleRate));
+			const auto music = analyse(musicBuffer, sampleRate);
+			QVERIFY2(music != std::nullopt, qPrintable(context + "the music fixture refused"));
+
+			QCOMPARE(music->windows, static_cast<f_cnt_t>(41));
+			QVERIFY2(std::fabs(weightSum(*music) - 40.0) <= 40.0 * 1e-6,
+				qPrintable(context + QString("expected a weight sum of 40.0, got %1")
+					.arg(weightSum(*music), 0, 'f', 4)));
+			QVERIFY2(music->key.tonic == 4 && music->key.mode == KeyMode::Major
+				&& music->key.runnerUpTonic == 1 && music->key.runnerUpMode == KeyMode::Minor,
+				qPrintable(context + "expected E major over C# minor, got "
+					+ keyAndRunnerUp(*music)));
+			QVERIFY2(std::fabs(music->key.score - 0.8489) <= 1e-2
+				&& std::fabs(music->key.runnerUpScore - 0.6994) <= 1e-2,
+				qPrintable(context + QString("expected 0.8489 over 0.6994, got %1 over %2")
+					.arg(music->key.score, 0, 'f', 4).arg(music->key.runnerUpScore, 0, 'f', 4)));
+			QVERIFY2(music->key.tonic == musicReference->key.tonic
+				&& music->key.mode == musicReference->key.mode
+				&& music->key.runnerUpTonic == musicReference->key.runnerUpTonic
+				&& music->key.runnerUpMode == musicReference->key.runnerUpMode
+				&& std::fabs(music->key.score - musicReference->key.score) <= 1e-2
+				&& std::fabs(music->key.runnerUpScore - musicReference->key.runnerUpScore) <= 1e-2,
+				qPrintable(context + "the music key moved with the rate: "
+					+ keyAndRunnerUp(*music) + keyAndRunnerUp(*musicReference)));
+			QVERIFY2(lengthMismatches(*music).isEmpty(),
+				qPrintable(context + lengthMismatches(*music)));
+			QVERIFY(allFinite(*music));
+		}
+	}
+
+	// The weights themselves, not only the key they lead to: the bin-82 tone and
+	// a single click of amplitude 1.0, each over two seconds at every swept rate,
+	// stay within 1e-6 of the same buffer at 44100 Hz on all twelve classes. The
+	// click is the analytic case - one non-zero sample inside two of its 20
+	// windows leaves each of those windows the flat share of the 184 used bins, so
+	// the sum is 2.0 windows and not 20 - answered A minor at 0.5235 over 0.2460
+	// at every rate, and the tone's loaded class stays at 19.9999966.
+	void the_same_sound_at_every_sample_rate_gives_the_same_weights()
+	{
+		const auto toneReference = analyse(binTone(2 * 44100, 44100, 82, 0.5), 44100);
+		const auto clickReference = analyse(impulse(2 * 44100, 44100, 1.0), 44100);
+		QVERIFY(toneReference != std::nullopt && clickReference != std::nullopt);
+
+		for (const int sampleRate : crossRates)
+		{
+			const QString context = QString("%1 Hz: ").arg(sampleRate);
+
+			const auto tone = analyse(binTone(2 * sampleRate, sampleRate, 82, 0.5), sampleRate);
+			QVERIFY2(tone != std::nullopt, qPrintable(context + "the tone refused"));
+			QCOMPARE(tone->windows, static_cast<f_cnt_t>(20));
+			QVERIFY2(weightDrift(*tone, *toneReference, 1e-6).isEmpty(),
+				qPrintable(context + weightDrift(*tone, *toneReference, 1e-6)));
+			QVERIFY2(absoluteWeightMismatch(*tone, 9, 19.9999966, 1e-6).isEmpty(),
+				qPrintable(context + absoluteWeightMismatch(*tone, 9, 19.9999966, 1e-6)
+					+ keyAndRunnerUp(*tone)));
+
+			const auto click = analyse(impulse(2 * sampleRate, sampleRate, 1.0), sampleRate);
+			QVERIFY2(click != std::nullopt, qPrintable(context + "the click refused"));
+			QCOMPARE(click->windows, static_cast<f_cnt_t>(20));
+			QVERIFY2(weightDrift(*click, *clickReference, 1e-6).isEmpty(),
+				qPrintable(context + weightDrift(*click, *clickReference, 1e-6)));
+			QVERIFY2(weightMismatches(*click, impulseWeights(2.0)).isEmpty(),
+				qPrintable(context + weightMismatches(*click, impulseWeights(2.0))));
+			// Two windows of weight inside 20 windows: the click reached exactly
+			// two of them and every other one heard nothing at all.
+			QVERIFY2(sumMismatch(*click, 2.0).isEmpty(),
+				qPrintable(context + sumMismatch(*click, 2.0)));
+			QVERIFY2(keyMismatch(*click, 9, KeyMode::Minor).isEmpty(),
+				qPrintable(context + keyMismatch(*click, 9, KeyMode::Minor)
+					+ keyAndRunnerUp(*click)));
+			QVERIFY2(scoreMismatch(*click, 0.5235, 0.2460).isEmpty(),
+				qPrintable(context + scoreMismatch(*click, 0.5235, 0.2460)
+					+ keyAndRunnerUp(*click)));
+			QVERIFY2(lengthMismatches(*click).isEmpty(),
+				qPrintable(context + lengthMismatches(*click)));
+			QVERIFY(allFinite(*click));
+		}
+	}
+
+	// The floor of the rate check is the Nyquist limit of the analysed band: the
+	// band ends at 1046.5 Hz, so 2093 Hz is the lowest rate that can carry it and
+	// is answered, while 0, a negative rate, 1, 1046 and 2092 are refused before
+	// any work - together with a null buffer. All five refusals use one
+	// full-length 8192-frame buffer, the same bin-82 tone a 44100 Hz analysis
+	// answers with one window: a refusal here can only be the rate, never a
+	// buffer too short for a window. At 2093 Hz and at 2094 Hz that same
+	// 8192-frame buffer becomes 41 analysed windows of the same tone.
+	void a_low_sample_rate_that_cannot_carry_the_band_is_refused()
+	{
+		const auto buffer = binTone(8192, 44100, 82, 0.5);
+		QVERIFY2(analyse(buffer, 44100) != std::nullopt,
+			"the refused rates below must fail on the rate, not on the length");
+		QVERIFY2(estimateKeyFromAudio(nullptr, 8192, 44100) == std::nullopt,
+			"a null buffer must be refused");
+
+		for (const int sampleRate : {0, -44100, 1, 1046, 2092})
+		{
+			QVERIFY2(analyse(buffer, sampleRate) == std::nullopt,
+				qPrintable(QString("sample rate %1 cannot carry 1046.5 Hz and must be refused")
+					.arg(sampleRate)));
+		}
+
+		for (const int sampleRate : {2093, 2094})
+		{
+			const auto lowRateBuffer = binTone(8192, sampleRate, 82, 0.5);
+			const auto result = analyse(lowRateBuffer, sampleRate);
+			const QString context = QString("%1 Hz: ").arg(sampleRate);
+			QVERIFY2(result != std::nullopt, qPrintable(context + "2093 Hz is the floor"));
+			QCOMPARE(result->windows, static_cast<f_cnt_t>(41));
+			QVERIFY2(sumMismatch(*result, 41.0).isEmpty(),
+				qPrintable(context + sumMismatch(*result, 41.0)));
+			QVERIFY2(pitchClassMismatch(*result, 9, 40.9998).isEmpty(),
+				qPrintable(context + pitchClassMismatch(*result, 9, 40.9998)));
+			QVERIFY2(keyMismatch(*result, 9, KeyMode::Major).isEmpty(),
+				qPrintable(context + keyMismatch(*result, 9, KeyMode::Major)
+					+ keyAndRunnerUp(*result)));
+			QVERIFY2(scoreMismatch(*result, 0.6845, 0.6842).isEmpty(),
+				qPrintable(context + scoreMismatch(*result, 0.6845, 0.6842)
+					+ keyAndRunnerUp(*result)));
+			QVERIFY2(allFinite(*result), qPrintable(context + "a non-finite number"));
+		}
 	}
 };
 
