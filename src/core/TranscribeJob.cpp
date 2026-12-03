@@ -31,6 +31,7 @@
 #include <QFileInfo>
 #include <QJsonObject>
 #include <QJsonValue>
+#include <QPointer>
 
 #include "AiSidecarClient.h"
 #include "Engine.h"
@@ -133,11 +134,28 @@ void TranscribeJob::submit()
 	params.insert("audio_path", m_audioFile);
 
 	QString error;
+	// The id comes back through a local: submitJob() writes it only after its
+	// own wait, so writing it into a member of a job that died during that
+	// wait would be a write into freed memory.
 	QString jobId;
+	// The client waits with a nested event loop, so the job can be destroyed
+	// while this request is out - by a cancel, by the window that owns it, by
+	// a deleteLater() that loop runs itself. The guard of this object says
+	// whether the code below may still touch it; a job that is gone stops
+	// here without a message and without a signal.
+	const QPointer<TranscribeJob> self = this;
 	if (!submitJob(m_port, "basicpitch", "transcribe", params, &jobId, &error))
 	{
+		if (self.isNull())
+		{
+			return; // a refused submit says nothing through a job that is gone
+		}
 		failWith(error);
 		return;
+	}
+	if (self.isNull())
+	{
+		return; // gone: the id is not stored and no status request is armed
 	}
 	m_jobId = jobId;
 
@@ -162,10 +180,22 @@ void TranscribeJob::poll()
 	// requests.
 	QJsonObject status;
 	QString error;
+	// Same guard as in submit(): this request is answered through a nested
+	// event loop too, and anything that ran in that window may have destroyed
+	// the job. Nothing between the call and its check touches this object.
+	const QPointer<TranscribeJob> self = this;
 	if (!jobStatus(m_port, m_jobId, &status, &error))
 	{
+		if (self.isNull())
+		{
+			return; // a refused request says nothing through a job that is gone
+		}
 		failWith(error);
 		return;
+	}
+	if (self.isNull())
+	{
+		return; // the whole snapshot is dropped: nothing read, added or emitted
 	}
 
 	// The "state" string decides, not the presence of a result.
@@ -275,6 +305,12 @@ void TranscribeJob::poll()
 	if (progressValue.isDouble())
 	{
 		emit progress(percentOf(progressValue.toDouble()));
+		// A slot of that very signal may have destroyed the job: nothing of it
+		// may be touched, and no further poll is armed, once it is gone.
+		if (self.isNull())
+		{
+			return;
+		}
 	}
 
 	// Re-armed only now that the answer came back, so one request at a time:

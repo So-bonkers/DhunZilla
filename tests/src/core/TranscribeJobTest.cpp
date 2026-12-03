@@ -1816,6 +1816,220 @@ private slots:
 			QString("sidecar job timed out after 100 ms"));
 		QVERIFY(!job.running());
 	}
+
+	// Both client calls wait in a nested event loop, so the job can die while
+	// one of them is out. Here the submit answer is held off for 500 ms and the
+	// job is destroyed 150 ms into that wait - once with a direct delete from a
+	// timer armed before the wait, once with a deleteLater() that that very
+	// loop executes, which is what a Cancel button does. Either way the answer
+	// arrives at a job that is gone: it stores no job id, sends nothing more -
+	// no status request at all - reports nothing, and the song keeps its tracks
+	// and its mixer channels.
+	void the_job_destroyed_during_the_submit_wait_sends_nothing_more()
+	{
+		using namespace lmms;
+		using namespace lmms::ai;
+
+		Song* song = Engine::getSong();
+		const int tracksBefore = static_cast<int>(song->tracks().size());
+		const int channelsBefore = static_cast<int>(Engine::mixer()->numChannels());
+
+		// The direct delete: the timer fires while submitJob() is still out,
+		// so its answer comes back to freed memory unless the job guards.
+		{
+			FakeSidecar fake;
+			QVERIFY(fake.ok());
+			fake.enqueue({202, "{\"job_id\":\"j7\"}", true, 500}); // held back
+			fake.enqueue({200, "{\"job_id\":\"j7\",\"state\":\"cancelled\"}",
+				true, 0});
+
+			TranscribeJob* job = new TranscribeJob(fake.port(), "song.wav");
+			job->setPollInterval(5);
+			QSignalSpy progressSpy(job, &TranscribeJob::progress);
+			QSignalSpy finishedSpy(job, &TranscribeJob::finished);
+			QSignalSpy failedSpy(job, &TranscribeJob::failed);
+			job->start();
+
+			bool destroyed = false;
+			QTimer::singleShot(150, [&job, &destroyed]()
+				{
+					delete job;
+					job = nullptr;
+					destroyed = true;
+				});
+
+			pumpEventsFor(1500);
+			QVERIFY(destroyed);
+			// The POST got through and nothing after it ever went out.
+			QCOMPARE(fake.requestCount(), 1);
+			QVERIFY(fake.request(0).startsWith("POST /jobs HTTP/1.1\r\n"));
+			// A gone job reports nothing at all.
+			QCOMPARE(progressSpy.count(), 0);
+			QCOMPARE(finishedSpy.count(), 0);
+			QCOMPARE(failedSpy.count(), 0);
+			QCOMPARE(static_cast<int>(song->tracks().size()), tracksBefore);
+			QCOMPARE(static_cast<int>(Engine::mixer()->numChannels()),
+				channelsBefore);
+		}
+
+		// The deferred delete: the deleteLater() is posted from inside the
+		// client's loop, and that same loop executes it - so the object is gone
+		// before submitJob() even returns.
+		{
+			FakeSidecar fake;
+			QVERIFY(fake.ok());
+			fake.enqueue({202, "{\"job_id\":\"j7\"}", true, 500}); // held back
+			fake.enqueue({200, "{\"job_id\":\"j7\",\"state\":\"cancelled\"}",
+				true, 0});
+
+			TranscribeJob* job = new TranscribeJob(fake.port(), "song.wav");
+			job->setPollInterval(5);
+			QSignalSpy progressSpy(job, &TranscribeJob::progress);
+			QSignalSpy finishedSpy(job, &TranscribeJob::finished);
+			QSignalSpy failedSpy(job, &TranscribeJob::failed);
+			job->start();
+
+			bool destroyed = false;
+			QTimer::singleShot(150, [&job, &destroyed]()
+				{
+					job->deleteLater();
+					QCoreApplication::sendPostedEvents(job, QEvent::DeferredDelete);
+					job = nullptr;
+					destroyed = true;
+				});
+
+			pumpEventsFor(1500);
+			QVERIFY(destroyed);
+			// Again: the POST and nothing more, no signal and nothing added.
+			QCOMPARE(fake.requestCount(), 1);
+			QVERIFY(fake.request(0).startsWith("POST /jobs HTTP/1.1\r\n"));
+			QCOMPARE(progressSpy.count(), 0);
+			QCOMPARE(finishedSpy.count(), 0);
+			QCOMPARE(failedSpy.count(), 0);
+			QCOMPARE(static_cast<int>(song->tracks().size()), tracksBefore);
+			QCOMPARE(static_cast<int>(Engine::mixer()->numChannels()),
+				channelsBefore);
+		}
+	}
+
+	// A status request is held open whose answer is a real "done" snapshot over
+	// a real one-track .mid of three notes - a snapshot that really would add a
+	// track - and the job is destroyed while that request is out. The snapshot
+	// is dropped whole: no note track, no mixer channel, no signal, and nothing
+	// is asked a third time.
+	void the_job_destroyed_during_a_status_wait_adds_no_track()
+	{
+		using namespace lmms;
+		using namespace lmms::ai;
+
+		QTemporaryDir dir;
+		QVERIFY(dir.isValid());
+		const QString midiFile = dir.path() + "/sidecar_output.mid";
+		QVERIFY(writeFile(midiFile, midiFileOf(threeNoteEvents())));
+
+		Song* song = Engine::getSong();
+		const auto before = snapshotSong(song);
+		const int tracksBefore = static_cast<int>(song->tracks().size());
+		const int channelsBefore = static_cast<int>(Engine::mixer()->numChannels());
+
+		FakeSidecar fake;
+		QVERIFY(fake.ok());
+		fake.enqueue({202, "{\"job_id\":\"j7\"}", true, 0});
+		fake.enqueue({200, doneSnapshot(midiFile), true, 500}); // held open
+
+		TranscribeJob* job = new TranscribeJob(fake.port(), "/j/destroyed take.wav");
+		job->setPollInterval(5);
+		QSignalSpy progressSpy(job, &TranscribeJob::progress);
+		QSignalSpy finishedSpy(job, &TranscribeJob::finished);
+		QSignalSpy failedSpy(job, &TranscribeJob::failed);
+		job->start();
+
+		bool destroyed = false;
+		QTimer::singleShot(150, [&job, &destroyed]()
+			{
+				delete job;
+				job = nullptr;
+				destroyed = true;
+			});
+
+		pumpEventsFor(1500);
+		QVERIFY(destroyed);
+		// The submit and that one status request - the answer reached a job that
+		// dropped it instead of reading the .mid.
+		QCOMPARE(fake.requestCount(), 2);
+		QVERIFY2(fake.request(1).startsWith("GET /jobs/j7 HTTP/1.1\r\n"),
+			fake.request(1).constData());
+		QCOMPARE(progressSpy.count(), 0);
+		QCOMPARE(finishedSpy.count(), 0);
+		QCOMPARE(failedSpy.count(), 0);
+		// Nothing of the song changed: not a track, not a clip, not a channel.
+		QCOMPARE(static_cast<int>(song->tracks().size()), tracksBefore);
+		QCOMPARE(static_cast<int>(Engine::mixer()->numChannels()), channelsBefore);
+		for (std::size_t i = 0; i < before.tracks.size(); ++i)
+		{
+			QCOMPARE(song->tracks()[i], before.tracks[i]);
+			QCOMPARE(song->tracks()[i]->numOfClips(), before.clipsPerTrack[i]);
+		}
+		for (int channel = 0; channel < before.channelCount; ++channel)
+		{
+			MixerChannel* old = Engine::mixer()->mixerChannel(channel);
+			QCOMPARE(old->m_name, before.channelNames[channel]);
+			QCOMPARE(old->m_volumeModel.value(), before.channelVolumes[channel]);
+		}
+	}
+
+	// A lambda connected to the job's own progress() signal destroys the job.
+	// The emit is the last thing the poll may do: the job must neither crash nor
+	// keep polling nor add anything, and it must report nothing after its own
+	// signal was handled.
+	void a_slot_of_progress_may_destroy_the_job()
+	{
+		using namespace lmms;
+		using namespace lmms::ai;
+
+		FakeSidecar fake;
+		QVERIFY(fake.ok());
+		fake.enqueue({202, "{\"job_id\":\"j7\"}", true, 0});
+		for (int i = 0; i < 10; ++i)
+		{
+			fake.enqueue({200, "{\"job_id\":\"j7\",\"state\":\"running\","
+				"\"progress\":0.5}", true, 0});
+		}
+
+		Song* song = Engine::getSong();
+		const int tracksBefore = static_cast<int>(song->tracks().size());
+		const int channelsBefore = static_cast<int>(Engine::mixer()->numChannels());
+
+		TranscribeJob* job = new TranscribeJob(fake.port(), "/j/destroyed take.wav");
+		job->setPollInterval(5);
+		QSignalSpy progressSpy(job, &TranscribeJob::progress);
+		QSignalSpy finishedSpy(job, &TranscribeJob::finished);
+		QSignalSpy failedSpy(job, &TranscribeJob::failed);
+
+		// The listener outlives the job, so this fires exactly once, from
+		// inside the emit, and the job is gone when the emit returns.
+		QObject listener;
+		bool destroyed = false;
+		connect(job, &TranscribeJob::progress, &listener,
+			[&job, &destroyed](int)
+			{
+				delete job;
+				job = nullptr;
+				destroyed = true;
+			});
+
+		job->start();
+		pumpEventsFor(1500);
+		QVERIFY(destroyed);
+		// The submit plus the one status request whose snapshot reported the
+		// progress: no poll was armed after the job was gone.
+		QCOMPARE(fake.requestCount(), 2);
+		QCOMPARE(progressSpy.count(), 1); // that one signal, and no other
+		QCOMPARE(finishedSpy.count(), 0);
+		QCOMPARE(failedSpy.count(), 0);
+		QCOMPARE(static_cast<int>(song->tracks().size()), tracksBefore);
+		QCOMPARE(static_cast<int>(Engine::mixer()->numChannels()), channelsBefore);
+	}
 };
 
 QTEST_GUILESS_MAIN(TranscribeJobTest)
