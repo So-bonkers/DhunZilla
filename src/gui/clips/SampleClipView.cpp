@@ -31,6 +31,7 @@
 #include <QLineEdit>
 #include <QVBoxLayout>
 
+#include "AudioToMidiProgressWindow.h"
 #include "FileDialog.h"
 #include "GuiApplication.h"
 #include "AutomationEditor.h"
@@ -174,6 +175,7 @@ void SampleClipView::constructContextMenu(QMenu* cm)
 	cm->addSeparator();
 
 	StemSplitProgressWindow::addSplitStemsAction(cm, m_clip, this);
+	AudioToMidiProgressWindow::addAudioToMidiAction(cm, m_clip, this);
 
 	cm->addSeparator();
 

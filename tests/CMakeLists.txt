@@ -11,6 +11,7 @@ set(LMMS_TESTS
 	src/core/AudioAnalysisTest.cpp
 	src/core/AudioBufferTest.cpp
 	src/core/AudioEngineTeardownTest.cpp
+	src/core/AudioToMidiProgressWindowTest.cpp
 	src/core/AutomatableModelTest.cpp
 	src/core/BandEnergyTest.cpp
 	src/core/ControlCatalogTest.cpp
