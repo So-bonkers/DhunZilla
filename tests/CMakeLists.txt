@@ -29,6 +29,7 @@ set(LMMS_TESTS
 	src/core/MixerCreateChannelTest.cpp
 	src/core/NoteImportTest.cpp
 	src/core/NotesFromPitchTrackTest.cpp
+	src/core/NoteVelocitiesFromLoudnessTest.cpp
 	src/core/ProjectDiffTest.cpp
 	src/core/ProjectSummaryTest.cpp
 	src/core/ProjectVersionTest.cpp
