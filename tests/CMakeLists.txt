@@ -44,6 +44,7 @@ set(LMMS_TESTS
 	src/core/SampleTrackExportTest.cpp
 	src/core/SidecarProgressWindowTest.cpp
 	src/core/SimilarSamplesWindowTest.cpp
+	src/core/SingToNotesWindowTest.cpp
 	src/core/SongLoadTest.cpp
 	src/core/StemBundleTest.cpp
 	src/core/StemImportTest.cpp

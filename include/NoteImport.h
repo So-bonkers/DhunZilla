@@ -32,6 +32,7 @@
 
 #include <QString>
 
+#include "PitchBendCurves.h"
 #include "lmms_export.h"
 
 namespace lmms {
@@ -62,6 +63,15 @@ struct MidiFileNote;
 	\param name The name of the new track and of its new mixer channel; must
 		not be empty.
 	\param song The song to append the track to.
+	\param curves Optional pitch bends, one curve per note (`curves[i]` belongs
+		to `notes[i]`); empty, the default, writes none and changes nothing
+		else. A point's `time` (seconds, 0 .. the note's length) and `cents`
+		(-1200 .. 1200) become one point of that note's own detuning
+		automation, at the nearest whole tick from the note's start and in
+		semitones (`cents / 100`); of two points on one tick the later one
+		stays, and a note with an empty curve gets no detuning at all. A
+		non-empty list of another size than `notes`, or a point outside the
+		ranges, refuses the whole list.
 	\param error If not null and the list is refused, set to a human-readable
 		description of the first problem found; left exactly as it was on
 		success. May be null.
@@ -69,7 +79,8 @@ struct MidiFileNote;
 		that case nothing at all was added: no channel, no track, no clip.
 */
 LMMS_EXPORT bool addNoteTrack(const std::vector<MidiFileNote>& notes,
-	const QString& name, Song* song, QString* error = nullptr);
+	const QString& name, Song* song, QString* error = nullptr,
+	const std::vector<std::vector<PitchBendPoint>>& curves = {});
 
 } // namespace lmms
 

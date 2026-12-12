@@ -31,6 +31,8 @@
 
 #include <QString>
 
+#include "AutomationClip.h"
+#include "DetuningHelper.h"
 #include "Engine.h"
 #include "InstrumentTrack.h"
 #include "LmmsTypes.h"
@@ -71,7 +73,7 @@ struct PreparedNote
 
 
 bool addNoteTrack(const std::vector<MidiFileNote>& notes, const QString& name,
-	Song* song, QString* error)
+	Song* song, QString* error, const std::vector<std::vector<PitchBendPoint>>& curves)
 {
 	auto fail = [error](const QString& message)
 	{
@@ -89,6 +91,10 @@ bool addNoteTrack(const std::vector<MidiFileNote>& notes, const QString& name,
 	if( notes.empty() )
 	{
 		return fail( QStringLiteral("no notes to add") );
+	}
+	if( !curves.empty() && curves.size() != notes.size() )
+	{
+		return fail( QStringLiteral("there must be one pitch bend curve per note") );
 	}
 
 	// The tempo the song has right now, and the same relation
@@ -158,6 +164,24 @@ bool addNoteTrack(const std::vector<MidiFileNote>& notes, const QString& name,
 			return fail( which + QStringLiteral( " is too far into the song" ) );
 		}
 
+		if( !curves.empty() )
+		{
+			for( const auto& point : curves[i] )
+			{
+				if( !std::isfinite( point.time ) || point.time < 0.0
+					|| point.time > note.length )
+				{
+					return fail( which + QStringLiteral(
+						": pitch bend time must be inside the note" ) );
+				}
+				if( !std::isfinite( point.cents ) || std::abs( point.cents ) > 1200.0 )
+				{
+					return fail( which + QStringLiteral(
+						": pitch bend must be between -1200 and 1200 cents" ) );
+				}
+			}
+		}
+
 		prepared.push_back( PreparedNote{
 			tick_t( position ),
 			tick_t( length ),
@@ -185,12 +209,29 @@ bool addNoteTrack(const std::vector<MidiFileNote>& notes, const QString& name,
 	track->setName( name );
 
 	auto clip = static_cast<MidiClip*>( track->createClip( TimePos( 0 ) ) );
-	for( const auto& note : prepared )
+	for( std::size_t i = 0; i < prepared.size(); ++i )
 	{
+		const auto& note = prepared[i];
 		// Not quantized: that would dereference the GUI's piano roll, which
 		// does not exist headless, and the positions are already the ticks.
-		clip->addNote( Note( TimePos( note.length ), TimePos( note.position ),
-			note.key, note.volume ), false );
+		Note* added = clip->addNote( Note( TimePos( note.length ),
+			TimePos( note.position ), note.key, note.volume ), false );
+
+		if( curves.empty() || curves[i].empty() )
+		{
+			continue;
+		}
+
+		// The detuning is in semitones, ticks from the note's own start;
+		// createDetuning() already put a tick-0 point there, dropped first.
+		added->createDetuning();
+		added->detuning()->automationClip()->clear();
+		for( const auto& point : curves[i] )
+		{
+			added->detuning()->automationClip()->putValue(
+				TimePos( tick_t( std::llround( point.time * ticksPerSecond ) ) ),
+				float( point.cents / 100.0 ), false, true );
+		}
 	}
 
 	return true;

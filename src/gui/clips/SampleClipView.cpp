@@ -43,6 +43,7 @@
 #include "RemoveNoiseWindow.h"
 #include "SampleClip.h"
 #include "SampleThumbnailRenderer.h"
+#include "SingToNotesWindow.h"
 #include "Song.h"
 #include "StemSplitProgressWindow.h"
 #include "StringPairDrag.h"
@@ -190,6 +191,10 @@ void SampleClipView::constructContextMenu(QMenu* cm)
 	cm->addSeparator();
 
 	RemoveNoiseWindow::addRemoveNoiseAction(cm, m_clip, this);
+
+	cm->addSeparator();
+
+	SingToNotesWindow::addSingToNotesAction(cm, m_clip, this);
 }
 
 
