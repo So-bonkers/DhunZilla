@@ -29,7 +29,7 @@ DhunZilla is an in-development fork of [LMMS](https://lmms.io/) that adds AI-ass
 		<a href="https://lmms.io/download"><img src="https://img.shields.io/github/release/LMMS/lmms.svg?maxAge=3600" 	alt="Latest stable release"></a>
 		<a href="https://github.com/LMMS/lmms/releases"><img src="https://img.shields.io/github/downloads/LMMS/lmms/total.svg?maxAge=3600" alt="Overall downloads on Github"></a>
 		<a href="https://discord.gg/3sc5su7"><img src="https://img.shields.io/badge/chat-on%20discord-7289DA.svg" alt="Join the chat at Discord"></a>
-		<a href="https://www.transifex.com/lmms/lmms/"><img src="https://img.shields.io/badge/localise-on_transifex-green.svg"></a>
+		<a href="https://explore.transifex.com/lmms/lmms"><img src="https://img.shields.io/badge/localise-on_transifex-green.svg"></a>
 	</p>
 </div>
 

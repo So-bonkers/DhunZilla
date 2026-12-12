@@ -57,6 +57,7 @@ set(LMMS_SRCS
 	core/Microtuner.cpp
 	core/MidiFileReader.cpp
 	core/MixHelpers.cpp
+	core/MixerChannelLcdModel.cpp
 	core/Model.cpp
 	core/ModelVisitor.cpp
 	core/Note.cpp
