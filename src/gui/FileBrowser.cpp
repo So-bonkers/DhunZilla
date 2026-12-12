@@ -64,6 +64,7 @@
 #include "SampleClip.h"
 #include "SamplePlayHandle.h"
 #include "SampleTrack.h"
+#include "SimilarSamplesWindow.h"
 #include "Song.h"
 #include "StringPairDrag.h"
 #include "TextFloat.h"
@@ -661,6 +662,18 @@ void FileBrowserTreeWidget::contextMenuEvent(QContextMenuEvent* e)
 		if (file->isTrack())
 		{
 			contextMenu.addAction(tr("Send to active instrument-track"), [&] { sendToActiveInstrumentTrack(file); });
+		}
+
+		if (file->type() == FileItem::FileType::Sample && SimilarSamplesWindow::canFindSimilar(file->fullName()))
+		{
+			contextMenu.addAction(tr("Find similar samples"), [this, file] {
+				auto depth = 0;
+				for (auto up = file->parent(); up != nullptr; up = up->parent()) { ++depth; }
+				SimilarSamplesWindow::findSimilar(file->fullName(), depth, [this](const QString& path) {
+					auto item = FileItem{QFileInfo{path}.fileName(), QFileInfo{path}.absolutePath()};
+					previewFileItem(&item);
+				}, this);
+			});
 		}
 
 		addActionsGroup(tr("Song Editor"), getContextActions(file, true));

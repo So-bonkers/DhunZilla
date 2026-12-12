@@ -24,6 +24,15 @@
 
 
 #include "Engine.h"
+
+#include <mutex>
+
+#include "lmmsconfig.h"
+
+#ifdef LMMS_HAVE_FFTW3F_THREADS
+#include <fftw3.h>
+#endif
+
 #include "AudioEngine.h"
 #include "ConfigManager.h"
 #include "Mixer.h"
@@ -57,6 +66,11 @@ void* Engine::s_dndPluginKey = nullptr;
 
 void Engine::init( bool renderOnly )
 {
+#ifdef LMMS_HAVE_FFTW3F_THREADS
+	static auto plannerThreadSafe = std::once_flag{};
+	std::call_once(plannerThreadSafe, [] { fftwf_make_planner_thread_safe(); });
+#endif
+
 	Engine *engine = inst();
 
 	emit engine->initProgress(tr("Generating wavetables"));

@@ -17,6 +17,7 @@
 #cmakedefine LMMS_HOST_PPC64
 
 #cmakedefine LMMS_HAVE_ALSA
+#cmakedefine LMMS_HAVE_FFTW3F_THREADS
 #cmakedefine LMMS_HAVE_FLUIDSYNTH
 #cmakedefine LMMS_HAVE_JACK
 #cmakedefine LMMS_HAVE_JACK_PRENAME

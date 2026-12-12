@@ -36,8 +36,11 @@ set(LMMS_TESTS
 	src/core/QuantizeNotesTest.cpp
 	src/core/ReduceNoiseTest.cpp
 	src/core/RelativePathsTest.cpp
+	src/core/SampleDescriptorTest.cpp
+	src/core/SampleIndexTest.cpp
 	src/core/SampleTrackExportTest.cpp
 	src/core/SidecarProgressWindowTest.cpp
+	src/core/SimilarSamplesWindowTest.cpp
 	src/core/SongLoadTest.cpp
 	src/core/StemBundleTest.cpp
 	src/core/StemImportTest.cpp

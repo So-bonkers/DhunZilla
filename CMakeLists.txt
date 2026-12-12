@@ -565,6 +565,18 @@ ENDIF(WANT_JACK)
 
 # check for FFTW3F-library
 FIND_PACKAGE(FFTW COMPONENTS fftw3f REQUIRED)
+# FFTW's planner can be made thread-safe where libfftw3f_threads (FFTW >= 3.3.5) exists
+get_filename_component(FFTW3F_LIBRARY_DIR "${FFTW3F_LIBRARY}" DIRECTORY)
+find_library(FFTW3F_THREADS_LIBRARY NAMES fftw3f_threads HINTS "${FFTW3F_LIBRARY_DIR}")
+if(FFTW3F_THREADS_LIBRARY)
+	include(CheckLibraryExists)
+	set(CMAKE_REQUIRED_LIBRARIES ${FFTW3F_LIBRARIES})
+	check_library_exists("${FFTW3F_THREADS_LIBRARY}" fftwf_make_planner_thread_safe "" LMMS_FFTW3F_HAS_THREAD_SAFE_PLANNER)
+	unset(CMAKE_REQUIRED_LIBRARIES)
+	if(LMMS_FFTW3F_HAS_THREAD_SAFE_PLANNER)
+		set(LMMS_HAVE_FFTW3F_THREADS TRUE)
+	endif()
+endif()
 
 # check for FLTK
 set(FLTK_SKIP_OPENGL TRUE)

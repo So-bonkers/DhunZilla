@@ -91,6 +91,8 @@ set(LMMS_SRCS
 	core/SampleBuffer.cpp
 	core/SampleClip.cpp
 	core/SampleDecoder.cpp
+	core/SampleDescriptor.cpp
+	core/SampleIndex.cpp
 	core/SamplePlayHandle.cpp
 	core/SampleRecordHandle.cpp
 	core/SampleThumbnailCache.cpp
