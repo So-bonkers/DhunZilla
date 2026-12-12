@@ -40,6 +40,7 @@
 #include "embed.h"
 #include "FontHelper.h"
 #include "PathUtil.h"
+#include "RemoveNoiseWindow.h"
 #include "SampleClip.h"
 #include "SampleThumbnailRenderer.h"
 #include "Song.h"
@@ -185,6 +186,10 @@ void SampleClipView::constructContextMenu(QMenu* cm)
 	cm->addSeparator();
 
 	DetectSampleKeyWindow::addDetectKeyAction(cm, m_clip, this);
+
+	cm->addSeparator();
+
+	RemoveNoiseWindow::addRemoveNoiseAction(cm, m_clip, this);
 }
 
 

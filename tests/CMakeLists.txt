@@ -36,6 +36,7 @@ set(LMMS_TESTS
 	src/core/QuantizeNotesTest.cpp
 	src/core/ReduceNoiseTest.cpp
 	src/core/RelativePathsTest.cpp
+	src/core/RemoveNoiseWindowTest.cpp
 	src/core/SampleDescriptorTest.cpp
 	src/core/SampleIndexTest.cpp
 	src/core/SampleTrackExportTest.cpp

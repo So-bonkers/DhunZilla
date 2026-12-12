@@ -89,6 +89,7 @@ SimilarSamplesWindow::SimilarSamplesWindow(const QString& sampleFile, const QStr
 	, m_preview(std::move(preview))
 {
 	setWindowTitle(tr("Similar samples"));
+	resize(560, 380);
 
 	auto layout = new QVBoxLayout{this};
 	m_status = new QLabel{tr("Indexing samples..."), this};
@@ -275,6 +276,8 @@ void SimilarSamplesWindow::finish()
 		item->setData(0, Qt::UserRole, match.path);
 		m_tree->addTopLevelItem(item);
 	}
+	m_tree->resizeColumnToContents(0);
+	m_tree->resizeColumnToContents(1);
 	m_status->setText(tr("Samples that sound like %1:").arg(QFileInfo{m_query}.fileName()));
 }
 
