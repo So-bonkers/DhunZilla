@@ -1,6 +1,7 @@
 # Plan: DhunZilla's signature features on an LMMS fork
 
-Status: adopted 2026-11-30 (ADR-0001). Supersedes the JUCE GUI track (old ADR-0007).
+Status: adopted 2026-11-30 (ADR-0001). Supersedes the JUCE GUI track (old ADR-0007). Progress last updated 2026-12-12
+(see §3a).
 Source of the feature list: `ai-daw-plan.md` §5 (tiers 1–3) and §5b (generation layer).
 
 ## 1. Shape of the system
@@ -37,7 +38,7 @@ Effort = rough loop-weeks at today's pace; LMMS-side GUI work counted in.
 
 | Feature (plan tier) | LMMS building blocks we reuse | What we add | Effort |
 |---|---|---|---|
-| **Stem split** (T1) | sample tracks, mixer channels, sample clips | ✅ spike done (`tools/stems_to_lmms.py`: track + mixer channel per stem, residual track so the sum is exact). Next: right-click audio clip → "Split stems" → background job → tracks appear; job panel with progress | 2–3 |
+| **Stem split** (T1) | sample tracks, mixer channels, sample clips | ✅ spike done (`tools/stems_to_lmms.py`). ✅ in the GUI (2026-12-01): right-click a sample clip → "Split stems" → background job → tracks appear, split clip muted. Still open: a shared job panel | 2–3 |
 | **Audio → MIDI** (T1) | instrument tracks, MIDI clips, piano roll, MidiImport plugin | basic-pitch job on a clip or stem → new instrument track with notes (write notes directly, not via .mid, to keep provenance) | 2 |
 | **Split-then-transcribe** (T1 combo) | the two above | one action: split, then transcribe chosen stems | 1 |
 | **Key / BPM detect on import** (T1) | song tempo, piano-roll scale/key marking (1.3 has scales/keymaps) | analysis job (tempo, key, chords) → offer to set tempo + mark scale; the spike needed this already (tempo was guessed) | 2 |
@@ -53,6 +54,29 @@ Effort = rough loop-weeks at today's pace; LMMS-side GUI work counted in.
 | **Copilot** (T3) | `rendertracks`, AutomatableModel names/ranges, ProjectJournal | see §4b: read-only Q&A first, then suggest-and-apply ops | v0 3, v1 with §4 |
 | **NL editing, MCP** (T3) | ProjectJournal (undo) | **command layer** (see §4) + MCP/local socket server inside LMMS; read-only first, writes behind diff preview + consent | 6–8 |
 | **AI singer / voice conversion, realtime AI FX** (T2/T3) | effect plugin API | later; realtime path needs a native effect plugin, not the sidecar | later |
+
+## 3a. Progress (2026-12-12)
+
+What is merged into the fork (`main`), by feature. WP ids are the loop's work packages (agent-build-kit/loop-lmms/backlog.tsv).
+"Real run" = the planner's check on real recordings before merge (`e2e/real_runs.tsv`).
+
+| Feature | Done (in `main`) | In progress / queued |
+|---|---|---|
+| **Stem split** (T1) | ✅ **Usable in the GUI.** Sidecar client (1005), stem bundle read/verify (1003, 1018), stems → tracks (1004), `lmms importstems` CLI (1006, 1007), StemSplitJob (1011, 1025, 1026, 1035), "Split stems" menu action with progress, split clip muted (1012, 1034) | shared job panel: not started |
+| **Audio → MIDI** (T1) | ✅ **Usable in the GUI.** MIDI reader (1031), TranscribeJob (1032, 1043, 1044), pitch range (1045), notes → instrument track (1024), "Audio to MIDI" menu action with progress (1033, real run PASS 2026-12-11) | — |
+| **Split-then-transcribe** (T1 combo) | building blocks above | split into 3 packages (one window was over the size cap): 1055 shared progress-window base (drafting), 1056 window + split step, 1053 transcribe chain |
+| **Key / BPM detect** (T1) | ✅ **Usable in the GUI.** Tempo of audio (1022, kept at that version by 1047 after two tuning attempts failed on unseen songs), "Detect tempo" with "Set project tempo" (1027); key of notes (1020, 1042) and of a MIDI clip with "Mark in piano roll" (1028, 1029); key of audio (1030, 1036, 1046, 1054) and "Detect key" on a sample clip (1050, real run PASS 2026-12-11) | chords: 1061 queued. "On import" (automatic offer when a file is dropped in): not planned yet |
+| **Sing/hum → instrument** (T1) | pitch track (1039), pitch track → notes (1040, real run PASS 2026-12-11 with a one-semitone tolerance), quantize with strength (1019, 1048) | "Sing to notes" menu action with quantize slider (1049): implemented, waiting for its real run. Velocity from loudness (1057), per-note pitch bends (1058, 1059) and both in the window (1060): queued |
+| **Noise removal / de-reverb** (T1) | — | in-house `reduceNoise()` (1051): first version failed its real run on recorded room/traffic noise (2026-12-11), revised version being implemented; "Remove noise" menu action (1052) after it. De-reverb: not planned yet |
+| **Semantic sample browser** (T1) | — | in-house "find samples that sound like this one" first (no sidecar): fingerprint (1062), folder index (1063), "Find similar samples" in the file browser (1064). Text search ("snares like this") needs an embedding model: later |
+| **AI data (§2)** | `<aidata>` element survives load/save (1002); typed provenance records in it (1016) — i.e. v1, not the v0 `.ai/` folder | wiring the jobs to write provenance records: not started |
+| **Copilot (§4b)** | read side, all headless: `projectSummary()` (1013), `controlCatalog()` (1014), `analyzeAudio()` (1015), BS.1770 loudness (1017), band energies (1021), `diffProjectSummaries()` (1023) | the panel itself: deliberately after the T1 features (owner, 2026-12-02) |
+| **Command layer (§4), T2, T3** | — | not started |
+| **Fork fixes** | headless `lmms resave` (1001); project load hang (1008); render abort at exit (1009); sample-track render repeatability (1010); mixer channel creation race (1038) | upstream later (owner decision 2) |
+
+Phases: **A done** (fork, CI, loop retargeted: 50 WPs merged, drafted and implemented by the local model). **B done** except
+the job panel, the `.ai/` folder (v1 `<aidata>` was built instead) and moving the sidecar into the repo. **C in progress**:
+detection done; sing/hum and noise removal under way; copilot panel waits for the T1 features. D–F not started.
 
 ## 4. The one big new piece: a command layer
 
@@ -108,8 +132,10 @@ mask each other below 200 Hz?"), and for v1 the proposed ops must validate and t
 1. **Fork home and name:** GitHub repository `DhunZilla`; the from-scratch repository is now `DhunZilla-archive`.
 2. **Upstream policy:** nothing goes to LMMS until our features are done and thoroughly tested; then the generic fixes together.
 3. **Qt5 vs Qt6:** Qt5 for now; Qt6 is built and tested at each milestone.
-4. **Sidecar:** moves into this repository; the old engine and app stay in the archive.
+4. **Sidecar:** moves into this repository; the old engine and app stay in the archive. (Not done yet, 2026-12-12.)
 5. **ADR-0007 (JUCE):** superseded by ADR-0001 here.
+
+Later (2026-12-02): finish all T1 features before the copilot.
 
 ## 8. Risks
 
