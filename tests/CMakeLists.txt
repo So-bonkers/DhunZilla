@@ -30,6 +30,7 @@ set(LMMS_TESTS
 	src/core/NoteImportTest.cpp
 	src/core/NotesFromPitchTrackTest.cpp
 	src/core/NoteVelocitiesFromLoudnessTest.cpp
+	src/core/PitchBendCurvesTest.cpp
 	src/core/ProjectDiffTest.cpp
 	src/core/ProjectSummaryTest.cpp
 	src/core/ProjectVersionTest.cpp
