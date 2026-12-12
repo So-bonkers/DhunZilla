@@ -83,6 +83,7 @@ set(LMMS_SRCS
 	core/ProjectVersion.cpp
 	core/QuantizeMidiNotes.cpp
 	core/QuantizeNotes.cpp
+	core/ReduceNoise.cpp
 	core/RemotePlugin.cpp
 	core/RenderManager.cpp
 	core/RingBuffer.cpp
