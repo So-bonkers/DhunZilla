@@ -4,6 +4,8 @@ set(CMAKE_INCLUDE_CURRENT_DIR ON)
 set(CMAKE_AUTOMOC ON)
 
 set(LMMS_TESTS
+	src/core/AceMusicClientTest.cpp
+	src/core/AceMusicServiceTest.cpp
 	src/core/AiDataTest.cpp
 	src/core/AiJobRecordsTest.cpp
 	src/core/AiSidecarClientTest.cpp

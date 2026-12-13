@@ -1,6 +1,8 @@
 set(LMMS_SRCS
 	${LMMS_SRCS}
 
+	core/AceMusicClient.cpp
+	core/AceMusicService.cpp
 	core/AiJobRecords.cpp
 	core/AiSidecarClient.cpp
 	core/AudioAnalysis.cpp

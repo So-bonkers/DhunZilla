@@ -29,12 +29,14 @@
 
 #include <QDebug>
 #include <QEventLoop>
+#include <QFile>
 #include <QFileInfo>
 #include <QLocale>
 #include <QTimer>
 #include <QTranslator>
 #include <QApplication>
 #include <QMessageBox>
+#include <QProcess>
 #include <QPushButton>
 #include <QTextStream>
 
@@ -56,6 +58,8 @@
 
 #include <csignal>  // To register the signal handler
 
+#include "AceMusicClient.h"
+#include "AceMusicService.h"
 #include "MainApplication.h"
 #include "ConfigManager.h"
 #include "CopilotClient.h"
@@ -173,6 +177,7 @@ void printHelp()
 		"  importstems <json> <out> [--bpm N] [--source WAV]  Make project <out> from stem bundle <json>\n"
 		"  copilot-context <project> [--budget N] [--question TEXT]  Print the copilot context of <project> as JSON\n"
 		"  copilot-ask <project> <question> [--url U] [--model M]  Ask the local model a question about <project>\n"
+		"  ace-generate --caption TEXT -o OUT.wav [--lyrics FILE] [--duration S] [--seed N] [--bpm N] [--key TEXT]  Make a song with the local ACE Music service\n"
 		"  resave <in> <out>                     Load project <in> and save it as <out>\n"
 		"  upgrade <in> [out]                    Upgrade file <in> and save as <out>\n"
 		"                                        Standard out is used if no output file\n"
@@ -275,6 +280,14 @@ int main( int argc, char * * argv )
 	CopilotAction copilotAction = CopilotAction::None;
 	QString copilotProject, copilotQuestion, copilotUrl, copilotModel;
 	int copilotBudget = 0;
+	// ace-generate: the song to make and the file to write; ace-watch: the
+	// port and the process of a service to stop once it has been idle
+	enum class AceAction { None, Generate, Watch };
+	AceAction aceAction = AceAction::None;
+	AceMusicRequest aceRequest;
+	QString aceLyricsFile, aceOut;
+	int acePort = 0;
+	qint64 acePid = 0;
 
 	// first of two command-line parsing stages
 	for (int i = 1; i < argc; ++i)
@@ -311,6 +324,12 @@ int main( int argc, char * * argv )
 		else if (arg == "copilot-context" || arg == "copilot-ask")
 		{
 			coreOnly = true;
+		}
+		else if (arg == "ace-generate" || arg == "ace-watch")
+		{
+			// what follows are this action's own arguments
+			coreOnly = true;
+			break;
 		}
 		else if (arg == "--allowroot")
 		{
@@ -668,6 +687,120 @@ int main( int argc, char * * argv )
 				}
 			}
 		}
+		else if( arg == "ace-generate" )
+		{
+			aceAction = AceAction::Generate;
+			aceRequest.duration = 30;
+
+			// every option takes the next argument as its value and the
+			// options run to the end of the command line
+			while( i + 1 < argc )
+			{
+				++i;
+				const QString option = QString::fromLocal8Bit( argv[i] );
+				const bool hasValue = i + 1 < argc;
+				const QString value = hasValue
+					? QString::fromLocal8Bit( argv[i + 1] ) : QString();
+				bool ok = false;
+
+				if( option == "--caption" )
+				{
+					if( value.trimmed().isEmpty() )
+					{
+						return usageError( "No caption specified" );
+					}
+					aceRequest.caption = value;
+				}
+				else if( option == "-o" )
+				{
+					if( value.isEmpty() )
+					{
+						return usageError( "No output file specified" );
+					}
+					if( !value.endsWith( ".wav", Qt::CaseInsensitive ) )
+					{
+						return usageError( "Output file must end in .wav" );
+					}
+					aceOut = value;
+				}
+				else if( option == "--lyrics" )
+				{
+					if( value.isEmpty() )
+					{
+						return usageError( "No lyrics file specified" );
+					}
+					aceLyricsFile = value;
+				}
+				else if( option == "--duration" )
+				{
+					const int duration = value.toInt( &ok );
+					if( !hasValue || !ok || duration < 10 || duration > 600 )
+					{
+						return usageError( "Invalid duration (10-600)" );
+					}
+					aceRequest.duration = duration;
+				}
+				else if( option == "--seed" )
+				{
+					const int seed = value.toInt( &ok );
+					if( !hasValue || !ok || seed < 0 )
+					{
+						return usageError( "Invalid seed (0-2147483647)" );
+					}
+					aceRequest.seed = seed;
+				}
+				else if( option == "--bpm" )
+				{
+					const int bpm = value.toInt( &ok );
+					if( !hasValue || !ok || bpm < 30 || bpm > 300 )
+					{
+						return usageError( "Invalid BPM (30-300)" );
+					}
+					aceRequest.bpm = bpm;
+				}
+				else if( option == "--key" )
+				{
+					if( value.trimmed().isEmpty() )
+					{
+						return usageError( "No key specified" );
+					}
+					aceRequest.keyscale = value;
+				}
+				else
+				{
+					return usageError( QString( "Invalid option %1" ).arg( option ) );
+				}
+
+				// the value was read with the option
+				++i;
+			}
+
+			if( aceRequest.caption.trimmed().isEmpty() )
+			{
+				return usageError( "No caption specified" );
+			}
+			if( aceOut.isEmpty() )
+			{
+				return usageError( "No output file specified" );
+			}
+		}
+		else if( arg == "ace-watch" )
+		{
+			aceAction = AceAction::Watch;
+
+			bool portOk = false;
+			bool pidOk = false;
+			acePort = i + 1 < argc
+				? QString::fromLocal8Bit( argv[i + 1] ).toInt( &portOk ) : 0;
+			acePid = i + 2 < argc
+				? QString::fromLocal8Bit( argv[i + 2] ).toLongLong( &pidOk ) : 0;
+			if( !portOk || acePort < 1 || acePort > 65535
+				|| !pidOk || acePid < 1 )
+			{
+				return usageError( "Invalid ace-watch arguments" );
+			}
+			i += 2;
+		}
 		else if( arg == "--allowroot" )
 		{
 			// Ignore, processed earlier
@@ -948,6 +1081,127 @@ int main( int argc, char * * argv )
 #endif
 
 	bool destroyEngine = false;
+
+	// if we are asked to make a song with the local ACE Music service, or to
+	// watch such a service, do it without starting the GUI or the engine and
+	// wait in a local event loop - the classes never wait themselves
+	if( aceAction == AceAction::Watch )
+	{
+		int exitCode = EXIT_SUCCESS;
+		{
+			AceMusicSettings settings = AceMusicSettings::fromEnvironment();
+			settings.port = acePort;
+			AceMusicService service( settings );
+			QEventLoop loop;
+			QObject::connect( &service, &AceMusicService::stopped, &loop,
+				&QEventLoop::quit );
+			service.watch( acePid );
+			loop.exec();
+		}
+		delete app;
+		return exitCode;
+	}
+
+	if( aceAction == AceAction::Generate )
+	{
+		if( !aceLyricsFile.isEmpty() )
+		{
+			QFile lyricsFile( aceLyricsFile );
+			if( !QFileInfo( aceLyricsFile ).isFile()
+				|| !lyricsFile.open( QIODevice::ReadOnly ) )
+			{
+				fprintf( stderr, "Could not read %s\n",
+					aceLyricsFile.toUtf8().constData() );
+				return EXIT_FAILURE;
+			}
+			aceRequest.lyrics = QString::fromUtf8( lyricsFile.readAll() );
+		}
+
+		const QFileInfo outInfo( aceOut );
+		if( outInfo.exists() || outInfo.isSymLink() )
+		{
+			fprintf( stderr, "Output file exists: %s\n",
+				aceOut.toUtf8().constData() );
+			return EXIT_FAILURE;
+		}
+
+		int exitCode = EXIT_FAILURE;
+		{
+			const AceMusicSettings settings = AceMusicSettings::fromEnvironment();
+			AceMusicService service( settings );
+			AceMusicClient client;
+			QEventLoop loop;
+			QString lastProgress;
+
+			QObject::connect( &service, &AceMusicService::failed, &loop,
+				[&]( const QString& message )
+				{
+					fprintf( stderr, "%s\n", message.toUtf8().constData() );
+					for( const QString& line : service.lastOutput() )
+					{
+						fprintf( stderr, "  %s\n", line.toUtf8().constData() );
+					}
+					fflush( stderr );
+					exitCode = EXIT_FAILURE;
+					loop.quit();
+				} );
+			QObject::connect( &service, &AceMusicService::ready, &loop,
+				[&]()
+				{
+					if( service.isOwned() )
+					{
+						// a separate process stops the service we started
+						// once it has been idle; it holds none of our pipes
+						QProcess watcher;
+						watcher.setProgram( QCoreApplication::applicationFilePath() );
+						watcher.setArguments( { QStringLiteral( "ace-watch" ),
+							QString::number( settings.port ),
+							QString::number( service.servicePid() ) } );
+						watcher.setStandardInputFile( QProcess::nullDevice() );
+						watcher.setStandardOutputFile( QProcess::nullDevice() );
+						watcher.setStandardErrorFile( QProcess::nullDevice() );
+						watcher.startDetached();
+					}
+					client.setBaseUrl( settings.baseUrl() );
+					client.generate( aceRequest, aceOut );
+				} );
+			QObject::connect( &client, &AceMusicClient::progress, &loop,
+				[&]( const QString& stage, double fraction )
+				{
+					const QString line = QStringLiteral( "%1 %2" )
+						.arg( stage, QString::number( fraction, 'f', 2 ) );
+					if( line != lastProgress )
+					{
+						lastProgress = line;
+						printf( "%s\n", line.toUtf8().constData() );
+						fflush( stdout );
+					}
+				} );
+			QObject::connect( &client, &AceMusicClient::finished, &loop,
+				[&]( const QString& path )
+				{
+					printf( "Wrote %s\n", path.toUtf8().constData() );
+					fflush( stdout );
+					exitCode = EXIT_SUCCESS;
+					loop.quit();
+				} );
+			QObject::connect( &client, &AceMusicClient::failed, &loop,
+				[&]( const QString& message )
+				{
+					fprintf( stderr, "%s\n", message.toUtf8().constData() );
+					fflush( stderr );
+					exitCode = EXIT_FAILURE;
+					loop.quit();
+				} );
+
+			if( service.ensureRunning() )
+			{
+				loop.exec();
+			}
+		}
+		delete app;
+		return exitCode;
+	}
 
 	// if we are re-saving a project, load it into the song model and save
 	// it again without starting the GUI and without entering the event loop
