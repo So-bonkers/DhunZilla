@@ -27,6 +27,8 @@
 #ifndef LMMS_SPLIT_AND_TRANSCRIBE_WINDOW_H
 #define LMMS_SPLIT_AND_TRANSCRIBE_WINDOW_H
 
+#include <optional>
+#include <utility>
 #include <vector>
 
 #include <QList>
@@ -82,6 +84,11 @@ public:
 	static QStringList stemNames();
 	//! The check box of that stem, nullptr for any other string.
 	QCheckBox* stemBox( const QString& stem ) const;
+	//! The pitch band the transcriber is asked for on that stem, in Hertz, as
+	//! the pair low-high: `bass` 30-400, `vocals` 75-1100. The name is compared
+	//! exactly, case and spaces included. `drums`, `other` and every other name
+	//! give std::nullopt, which means no band at all - not a band of zeros.
+	static std::optional<std::pair<double, double>> stemPitchRange( const QString& stem );
 	//! The clip this window was built for, nullptr once that clip is gone.
 	SampleClip* clip() const;
 

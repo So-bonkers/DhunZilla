@@ -36,6 +36,9 @@
 #include <QEvent>
 #include <QFile>
 #include <QHostAddress>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonParseError>
 #include <QAction>
 #include <QCheckBox>
 #include <QLabel>
@@ -780,6 +783,127 @@ private slots:
 		window.start();
 		QVERIFY(!window.hasJob());
 		QCOMPARE(window.errorText(), QString());
+	}
+
+	void the_stem_pitch_ranges_are_as_stated()
+	{
+		using namespace lmms::gui;
+
+		const auto bass = SplitAndTranscribeWindow::stemPitchRange(QStringLiteral("bass"));
+		QVERIFY(bass.has_value());
+		QCOMPARE(bass->first, 30.0);
+		QCOMPARE(bass->second, 400.0);
+
+		const auto vocals = SplitAndTranscribeWindow::stemPitchRange(QStringLiteral("vocals"));
+		QVERIFY(vocals.has_value());
+		QCOMPARE(vocals->first, 75.0);
+		QCOMPARE(vocals->second, 1100.0);
+
+		// The unpitched and the too-wide stem, and every name that is not one
+		// of the four exactly: no band at all, not a band of zeros.
+		const QStringList unbounded = {QStringLiteral("drums"), QStringLiteral("other"),
+			QStringLiteral("keys"), QStringLiteral("Bass"), QStringLiteral("bass "),
+			QString(), QStringLiteral("vocals2")};
+		for (const QString& stem : unbounded)
+		{
+			QVERIFY2(!SplitAndTranscribeWindow::stemPitchRange(stem).has_value(),
+				qPrintable(QStringLiteral("%1 must ask for no pitch range").arg(stem.isEmpty()
+					? QStringLiteral("<empty>") : stem)));
+		}
+	}
+
+	void each_stem_is_transcribed_with_its_own_pitch_range()
+	{
+		using namespace lmms;
+		using namespace lmms::gui;
+
+		// The body of a recorded request, parsed: Qt writes the keys of a
+		// QJsonObject sorted and a whole double without a decimal point, so the
+		// request text says the same thing in a shape no fixed string matches.
+		auto paramsOf = [](const QByteArray& request) -> QJsonObject
+		{
+			const int bodyStart = request.indexOf("\r\n\r\n");
+			if (bodyStart < 0)
+			{
+				return QJsonObject();
+			}
+			QJsonParseError error;
+			const QJsonDocument document =
+				QJsonDocument::fromJson(request.mid(bodyStart + 4), &error);
+			if (error.error != QJsonParseError::NoError || !document.isObject())
+			{
+				return QJsonObject();
+			}
+			return document.object().value("params").toObject();
+		};
+
+		QTemporaryDir dir;
+		QVERIFY(dir.isValid());
+		QVERIFY(writeWav(dir.path() + "/clip.wav", 8820));
+		const QString bundle = writeFixture(dir.path());
+		QVERIFY(!bundle.isEmpty());
+		SampleClip* clip = newClip(Engine::getSong());
+		clip->setSampleFile(dir.path() + "/clip.wav");
+		const int tracksBefore = trackCount();
+
+		const QStringList stems = {"bass", "drums", "other", "vocals"};
+		FakeSidecar fake;
+		QVERIFY(fake.ok());
+		enqueueSplit(fake, bundle);
+		for (int i = 0; i < stems.size(); ++i)
+		{
+			enqueueTranscribe(fake, QStringLiteral("t%1").arg(i + 1),
+				dir.path() + "/" + stems[i] + ".mid");
+		}
+		qputenv("LMMS_AI_SIDECAR_PORT", QByteArray::number(fake.port()));
+
+		QWidget parent;
+		SplitAndTranscribeWindow window(clip, &parent);
+		window.show();
+		for (const QString& stem : stems)
+		{
+			window.stemBox(stem)->setChecked(true);
+		}
+		window.start();
+		QVERIFY2(pumpUntil([&window]() { return !window.isVisible(); }, 20000),
+			"the chain never ended");
+		QVERIFY(!window.hasJob());
+		QCOMPARE(window.errorText(), QString());
+		// Two requests for the split, then a submit and one status per stem, in
+		// check-box order: the submits are requests 2, 4, 6 and 8.
+		QCOMPARE(fake.requestCount(), 10);
+		QCOMPARE(trackCount(), tracksBefore + 8);
+		QVERIFY(clip->isMuted());
+
+		for (int i = 0; i < stems.size(); ++i)
+		{
+			QVERIFY2(fake.request(2 + 2 * i).contains("\r\n\r\n"),
+				qPrintable(QStringLiteral("submit %1 has no body").arg(stems[i])));
+			QVERIFY2(paramsOf(fake.request(2 + 2 * i))
+				.value("audio_path").toString().endsWith(QStringLiteral("/") + stems[i]
+				+ QStringLiteral(".wav")),
+				qPrintable(QStringLiteral("submit %1 is not for %1.wav").arg(stems[i])));
+		}
+
+		const QJsonObject bassParams = paramsOf(fake.request(2));
+		QVERIFY2(bassParams.contains("opts"), "the bass submit carries no opts");
+		const QJsonObject bassOpts = bassParams.value("opts").toObject();
+		QCOMPARE(bassOpts.value("min_hz").toDouble(), 30.0);
+		QCOMPARE(bassOpts.value("max_hz").toDouble(), 400.0);
+
+		// The bass band is the bass's own: the drums and the other stem are
+		// asked for no band at all, so they carry no opts key whatsoever.
+		const QJsonObject drumsParams = paramsOf(fake.request(4));
+		QVERIFY2(!drumsParams.contains("opts"), "the drums submit carries an opts key");
+
+		const QJsonObject otherParams = paramsOf(fake.request(6));
+		QVERIFY2(!otherParams.contains("opts"), "the other submit carries an opts key");
+
+		const QJsonObject vocalsParams = paramsOf(fake.request(8));
+		QVERIFY2(vocalsParams.contains("opts"), "the vocals submit carries no opts");
+		const QJsonObject vocalsOpts = vocalsParams.value("opts").toObject();
+		QCOMPARE(vocalsOpts.value("min_hz").toDouble(), 75.0);
+		QCOMPARE(vocalsOpts.value("max_hz").toDouble(), 1100.0);
 	}
 };
 

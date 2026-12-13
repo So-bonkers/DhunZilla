@@ -82,6 +82,23 @@ QStringList SplitAndTranscribeWindow::stemNames()
 		QStringLiteral( "other" ), QStringLiteral( "vocals" ) };
 }
 
+std::optional<std::pair<double, double>> SplitAndTranscribeWindow::stemPitchRange( const QString& stem )
+{
+	// Which band each stem actually lives in, so that the transcriber is not
+	// left searching its whole range for a bass line. The names are the
+	// sidecar's own and are compared exactly; every other name - and the
+	// unpitched `drums` and the too-wide `other` - is asked for no band.
+	if( stem == QLatin1String( "bass" ) )
+	{
+		return std::pair<double, double>( 30.0, 400.0 );
+	}
+	if( stem == QLatin1String( "vocals" ) )
+	{
+		return std::pair<double, double>( 75.0, 1100.0 );
+	}
+	return std::nullopt;
+}
+
 QCheckBox* SplitAndTranscribeWindow::stemBox( const QString& stem ) const
 {
 	const int index = stemNames().indexOf( stem );
@@ -231,6 +248,12 @@ void SplitAndTranscribeWindow::nextStep()
 	setStepText( QStringLiteral( "Transcribing %1 (%2 of %3)..." ).arg( stem ).arg( k ).arg( m_n ) );
 	updatePercent( 0 );
 	auto job = new ai::TranscribeJob( m_port, entry->filePath );
+	// The band of this stem, before the job is started: a stem with no band of
+	// its own is never given one, so its submit carries no "opts" at all.
+	if( const auto range = stemPitchRange( stem ) )
+	{
+		job->setPitchRange( range->first, range->second );
+	}
 	adoptJob( job );
 	connect( job, &ai::TranscribeJob::failed, this, [this, stem]( const QString& message )
 		{
