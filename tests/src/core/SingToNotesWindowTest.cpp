@@ -43,9 +43,11 @@
 #include <QLayout>
 #include <QMenu>
 #include <QPointer>
+#include <QProgressBar>
 #include <QPushButton>
 #include <QSlider>
 #include <QString>
+#include <QThreadPool>
 #include <QTemporaryDir>
 #include <QWidget>
 
@@ -238,10 +240,26 @@ QString writeFixture(const QTemporaryDir& dir, const QString& name,
 	return writeWav(path, frames, rate) ? path : QString();
 }
 
+//! startSingToNotes(); when it starts an analysis, waits for the worker and
+//! processes events until the progress window is gone; returns the clip's window.
+SingToNotesWindow* startAndWait(SampleClip* clip, QWidget* parent)
+{
+	if (SingToNotesWindow* window = SingToNotesWindow::startSingToNotes(clip, parent))
+	{
+		return window;
+	}
+	QThreadPool::globalInstance()->waitForDone();
+	for (int i = 0; i < 500 && SingToNotesWindow::analysisWindow(clip); ++i)
+	{
+		QTest::qWait(20);
+	}
+	return SingToNotesWindow::windowOf(clip);
+}
+
 //! The notes a fresh window of `clip` holds, in song seconds (strength 0).
 std::vector<MidiFileNote> measured(SampleClip* clip, QWidget* parent)
 {
-	SingToNotesWindow* window = SingToNotesWindow::startSingToNotes(clip, parent);
+	SingToNotesWindow* window = startAndWait(clip, parent);
 	return window ? window->notesToAdd() : std::vector<MidiFileNote>();
 }
 
@@ -331,6 +349,9 @@ private slots:
 		QCOMPARE(SingToNotesWindow::canSingToNotes(empty), false);
 		QCOMPARE(SingToNotesWindow::startSingToNotes(empty, &parent), nullptr);
 		QCOMPARE(SingToNotesWindow::startSingToNotes(nullptr, &parent), nullptr);
+		QCOMPARE(SingToNotesWindow::analysisWindow(nullptr), nullptr);
+		QCOMPARE(SingToNotesWindow::windowOf(nullptr), nullptr);
+		QCOMPARE(SingToNotesWindow::analysisWindow(empty), nullptr);
 		QCOMPARE(parent.findChildren<SingToNotesWindow*>().count(), 0);
 
 		// a clip with a file is enabled, whatever the audio holds; adding the
@@ -343,6 +364,10 @@ private slots:
 		QVERIFY(menu2.actions().first()->isEnabled());
 		QCOMPARE(parent.findChildren<SingToNotesWindow*>().count(), 0);
 		menu2.actions().first()->trigger();
+		QVERIFY(SingToNotesWindow::analysisWindow(clip) != nullptr);
+		QCOMPARE(parent.findChildren<SingToNotesWindow*>().count(), 0);
+		QThreadPool::globalInstance()->waitForDone();
+		for (int i = 0; i < 500 && SingToNotesWindow::analysisWindow(clip); ++i) { QTest::qWait(20); }
 		QCOMPARE(parent.findChildren<SingToNotesWindow*>().count(), 1);
 	}
 
@@ -356,7 +381,7 @@ private slots:
 		const int channels = Engine::mixer()->numChannels();
 
 		QWidget parent;
-		SingToNotesWindow* window = SingToNotesWindow::startSingToNotes(clip, &parent);
+		SingToNotesWindow* window = startAndWait(clip, &parent);
 		QVERIFY(window != nullptr);
 		QVERIFY(window->isVisible());
 		QVERIFY(window->isWindow());
@@ -383,10 +408,10 @@ private slots:
 		QCOMPARE(slider->maximum(), 100);
 		QCOMPARE(slider->orientation(), Qt::Horizontal);
 		auto* grid = window->findChild<QComboBox*>();
-		QCOMPARE(grid->count(), 3);
-		QCOMPARE(grid->itemText(0), QString("1/4 beat"));
-		QCOMPARE(grid->itemText(1), QString("1/8 beat"));
-		QCOMPARE(grid->itemText(2), QString("1/16 beat"));
+		const QStringList labels = {"1/4", "1/8", "1/16", "1/32", "1/64", "1/4T", "1/8T",
+			"1/16T", "5 per beat", "7 per beat", "9 per beat"};
+		QCOMPARE(grid->count(), 11);
+		for (int i = 0; i < 11; ++i) { QCOMPARE(grid->itemText(i), labels[i]); }
 		QCOMPARE(window->findChild<QCheckBox*>()->text(), QString("Pitch bends"));
 
 		slider->setValue(37);
@@ -421,7 +446,7 @@ private slots:
 		QCOMPARE(int(Engine::mixer()->numChannels()), channels);
 	}
 
-	void the_analysis_starts_at_the_first_sound_and_lasts_30_seconds()
+	void the_analysis_starts_at_the_first_sound_and_has_no_cap()
 	{
 		QTemporaryDir dir;
 		QWidget parent;
@@ -443,13 +468,12 @@ private slots:
 			QVERIFY(std::abs(late[i].start - base[i].start - 40.0) < 0.001);
 		}
 
-		// 30 s from the first sound: 2 s and 33 s of a 35 s file is one note
-		const auto two = [&](double a, double b, double total, const QString& name) {
-			return measured(newClip(song, writeFixture(dir, name,
-				plain({Tone{a, 0.5, 60, 0.5}, Tone{b, 0.5, 64, 0.5}}, total, 8000), 8000)), &parent);
-		};
-		QCOMPARE(two(2.0, 33.0, 35.0, "c.wav").size(), std::size_t(1));
-		QCOMPARE(two(20.0, 35.0, 40.0, "d.wav").size(), std::size_t(2));
+		// no cap: notes at 2, 33 and 70 s of a 72 s file are three notes
+		const auto notes = measured(newClip(song, writeFixture(dir, "c.wav",
+			plain({Tone{2.0, 0.5, 60, 0.5}, Tone{33.0, 0.5, 64, 0.5}, Tone{70.0, 0.5, 67, 0.5}},
+				72.0, 8000), 8000)), &parent);
+		QCOMPARE(keysOf(notes), std::vector<int>({60, 64, 67}));
+		QVERIFY(std::abs(notes[2].start - 70.0) < 0.1);
 
 		// -60 dBFS: a quiet tone is not a sound, a slightly louder one is
 		const auto quiet = [&](double peak, const QString& name) {
@@ -494,7 +518,7 @@ private slots:
 		SampleClip* silent = newClip(song, file);
 		silent->setStartTimeOffset(TimePos(-800));
 		silent->changeLength(TimePos(80));
-		SingToNotesWindow* window = SingToNotesWindow::startSingToNotes(silent, &parent);
+		SingToNotesWindow* window = startAndWait(silent, &parent);
 		QCOMPARE(window->messageText(), QString("No notes found."));
 	}
 
@@ -507,7 +531,7 @@ private slots:
 		SampleClip* clip = newClip(song, writeFixture(dir, "zeros.wav",
 			std::vector<SampleFrame>(48000 * 3), 48000));
 		const int withClip = int(song->tracks().size());
-		SingToNotesWindow* window = SingToNotesWindow::startSingToNotes(clip, &parent);
+		SingToNotesWindow* window = startAndWait(clip, &parent);
 		QVERIFY(window != nullptr);
 		QCOMPARE(window->messageText(), QString("No notes found."));
 		QCOMPARE(window->notesText(), QString());
@@ -522,7 +546,7 @@ private slots:
 		// too short for any pitch estimate
 		SampleClip* tiny = newClip(song, writeFixture(dir, "tiny.wav",
 			plain({Tone{0.0, 0.01, 69, 0.5}}, 0.01, 48000), 48000));
-		QCOMPARE(SingToNotesWindow::startSingToNotes(tiny, &parent)->messageText(),
+		QCOMPARE(startAndWait(tiny, &parent)->messageText(),
 			QString("No notes found."));
 	}
 
@@ -541,16 +565,29 @@ private slots:
 		auto* slider = window.findChild<QSlider*>();
 		auto* grid = window.findChild<QComboBox*>();
 		slider->setValue(100);
-		const double steps[3] = {0.125, 0.0625, 0.03125}; // seconds at 120 bpm
-		for (int index = 0; index < 3; ++index)
+		QCOMPARE(SingToNotesWindow::gridBeats(0), 1.0);
+		QCOMPARE(SingToNotesWindow::gridBeats(1), 0.5);
+		QCOMPARE(SingToNotesWindow::gridBeats(2), 0.25);
+		QCOMPARE(SingToNotesWindow::gridBeats(3), 0.125);
+		QCOMPARE(SingToNotesWindow::gridBeats(4), 0.0625);
+		QVERIFY(SingToNotesWindow::gridBeats(5) == 2.0 / 3.0);
+		QVERIFY(SingToNotesWindow::gridBeats(6) == 1.0 / 3.0);
+		QVERIFY(SingToNotesWindow::gridBeats(7) == 1.0 / 6.0);
+		QVERIFY(SingToNotesWindow::gridBeats(8) == 1.0 / 5.0);
+		QVERIFY(SingToNotesWindow::gridBeats(9) == 1.0 / 7.0);
+		QVERIFY(SingToNotesWindow::gridBeats(10) == 1.0 / 9.0);
+		QCOMPARE(SingToNotesWindow::gridBeats(-1), 0.0);
+		QCOMPARE(SingToNotesWindow::gridBeats(11), 0.0);
+		for (int index = 0; index < 11; ++index)
 		{
 			grid->setCurrentIndex(index);
+			const double step = SingToNotesWindow::gridBeats(index) * 60.0 / 120.0; // seconds
 			const auto got = window.notesToAdd();
 			QCOMPARE(got.size(), notes.size());
 			for (std::size_t i = 0; i < got.size(); ++i)
 			{
-				const double lines = got[i].start / steps[index];
-				QVERIFY(std::abs(lines - std::round(lines)) < 1e-9);
+				const double lines = got[i].start / step;
+				QVERIFY(std::abs(got[i].start - std::round(lines) * step) < 1e-9);
 				QCOMPARE(got[i].key, notes[i].key);
 				QCOMPARE(got[i].length, notes[i].length);
 				QCOMPARE(got[i].velocity, notes[i].velocity);
@@ -558,7 +595,7 @@ private slots:
 		}
 
 		// half way
-		grid->setCurrentIndex(0);
+		grid->setCurrentIndex(2);
 		slider->setValue(50);
 		const auto half = window.notesToAdd();
 		const auto full = quantizeNotes(notes, 120.0, 0.25, 1.0);
@@ -596,7 +633,7 @@ private slots:
 		const int tracks = int(song->tracks().size());
 		const int channels = Engine::mixer()->numChannels();
 
-		SingToNotesWindow* window = SingToNotesWindow::startSingToNotes(clip, &parent);
+		SingToNotesWindow* window = startAndWait(clip, &parent);
 		QPointer<SingToNotesWindow> guard(window);
 		QCOMPARE(int(song->tracks().size()), tracks);
 		window->findChild<QSlider*>()->setValue(100);
@@ -627,7 +664,7 @@ private slots:
 		QCOMPARE(readFile(file), bytes);
 
 		// the next "Sing to notes" measures again and opens a new window
-		SingToNotesWindow* again = SingToNotesWindow::startSingToNotes(clip, &parent);
+		SingToNotesWindow* again = startAndWait(clip, &parent);
 		QVERIFY(again != window);
 		QVERIFY(again->isVisible());
 		QCOMPARE(int(song->tracks().size()), tracks + 1);
@@ -641,22 +678,22 @@ private slots:
 
 		QWidget parent;
 		SampleClip* clip = newClip(song, file);
-		SingToNotesWindow* window = SingToNotesWindow::startSingToNotes(clip, &parent);
+		SingToNotesWindow* window = startAndWait(clip, &parent);
 		window->findChild<QSlider*>()->setValue(40);
-		QCOMPARE(SingToNotesWindow::startSingToNotes(clip, &parent), window);
+		QCOMPARE(startAndWait(clip, &parent), window);
 		QCOMPARE(parent.findChildren<SingToNotesWindow*>().count(), 1);
 		QCOMPARE(window->strength(), 40);
 
 		// closing hides; the same window comes back with its controls
 		window->close();
 		QVERIFY(!window->isVisible());
-		QCOMPARE(SingToNotesWindow::startSingToNotes(clip, &parent), window);
+		QCOMPARE(startAndWait(clip, &parent), window);
 		QVERIFY(window->isVisible());
 		QCOMPARE(window->strength(), 40);
 
 		// another clip has its own window
 		SampleClip* other = newClip(song, file);
-		SingToNotesWindow* second = SingToNotesWindow::startSingToNotes(other, &parent);
+		SingToNotesWindow* second = startAndWait(other, &parent);
 		QVERIFY(second != window);
 
 		// the window goes away with its clip
@@ -669,19 +706,128 @@ private slots:
 		// ... with its parent widget
 		auto* lone = new QWidget;
 		SampleClip* third = newClip(song, file);
-		QPointer<SingToNotesWindow> viaParent(SingToNotesWindow::startSingToNotes(third, lone));
+		QPointer<SingToNotesWindow> viaParent(startAndWait(third, lone));
 		QVERIFY(!viaParent.isNull());
 		delete lone;
 		QVERIFY(viaParent.isNull());
-		QVERIFY(SingToNotesWindow::startSingToNotes(third, &parent) != nullptr);
+		QVERIFY(startAndWait(third, &parent) != nullptr);
 
 		// ... and with a cleared song
 		SampleClip* fourth = newClip(song, file);
-		QPointer<SingToNotesWindow> viaSong(SingToNotesWindow::startSingToNotes(fourth, &parent));
+		QPointer<SingToNotesWindow> viaSong(startAndWait(fourth, &parent));
 		QVERIFY(!viaSong.isNull());
 		song->clearProject();
 		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
 		QVERIFY(viaSong.isNull());
+	}
+
+	void the_analysis_runs_off_the_gui_thread_behind_a_progress_window()
+	{
+		QTemporaryDir dir;
+		QWidget parent;
+		Song* song = Engine::getSong();
+		const int tracks = int(song->tracks().size());
+		SampleClip* clip = newClip(song, writeFixture(dir, "long.wav",
+			sung(humLine(), 40.0, 48000), 48000));
+		const int withClip = int(song->tracks().size());
+		QVERIFY(withClip > tracks);
+
+		QCOMPARE(SingToNotesWindow::startSingToNotes(clip, &parent), nullptr);
+		QWidget* progress = SingToNotesWindow::analysisWindow(clip);
+		QVERIFY(progress != nullptr);
+		QVERIFY(!qobject_cast<SingToNotesWindow*>(progress));
+		QCOMPARE(progress->windowTitle(), QString("Sing to notes"));
+		QCOMPARE(progress->parentWidget(), &parent);
+		QVERIFY(progress->isVisible());
+		QVERIFY(progress->isWindow());
+		QCOMPARE(progress->layout()->count(), 3);
+		QCOMPARE(progress->findChildren<QLabel*>().count(), 1);
+		QCOMPARE(progress->findChildren<QPushButton*>().count(), 1);
+		QCOMPARE(progress->findChildren<QProgressBar*>().count(), 1);
+		QCOMPARE(progress->findChild<QLabel*>()->text(), QString("Analysing... 0 s"));
+		QCOMPARE(progress->findChild<QProgressBar*>()->minimum(), 0);
+		QCOMPARE(progress->findChild<QProgressBar*>()->maximum(), 0);
+		QCOMPARE(progress->findChild<QPushButton*>()->text(), QString("Cancel"));
+		QCOMPARE(SingToNotesWindow::windowOf(clip), nullptr);
+
+		// a second trigger shows the same progress window and starts nothing
+		QCOMPARE(SingToNotesWindow::startSingToNotes(clip, &parent), nullptr);
+		QCOMPARE(SingToNotesWindow::analysisWindow(clip), progress);
+		QCOMPARE(parent.findChildren<QProgressBar*>().count(), 1);
+
+		// the clip changes after the trigger: the result is the old audio's
+		clip->setSampleFile(writeFixture(dir, "other.wav", std::vector<SampleFrame>(48000), 48000));
+
+		SingToNotesWindow* window = startAndWait(clip, &parent);
+		QVERIFY(window != nullptr);
+		QCOMPARE(window->notesText(), QString("Notes: 8"));
+		QVERIFY(SingToNotesWindow::analysisWindow(clip) == nullptr);
+		QVERIFY(window->isVisible());
+		QCOMPARE(SingToNotesWindow::startSingToNotes(clip, &parent), window);
+		QCOMPARE(int(song->tracks().size()), withClip);
+	}
+
+	void cancel_and_a_deleted_clip_open_nothing()
+	{
+		QTemporaryDir dir;
+		QWidget parent;
+		Song* song = Engine::getSong();
+		const QString file = writeFixture(dir, "long.wav", sung(humLine(), 30.0, 48000), 48000);
+
+		// Cancel
+		SampleClip* clip = newClip(song, file);
+		const int tracks = int(song->tracks().size());
+		QCOMPARE(SingToNotesWindow::startSingToNotes(clip, &parent), nullptr);
+		QWidget* progress = SingToNotesWindow::analysisWindow(clip);
+		QVERIFY(progress != nullptr);
+		QPointer<QWidget> guard(progress);
+		progress->findChild<QPushButton*>()->click();
+		QCOMPARE(SingToNotesWindow::analysisWindow(clip), nullptr);
+		QVERIFY(!progress->isVisible());
+		QThreadPool::globalInstance()->waitForDone();
+		QTest::qWait(150);
+		QVERIFY(guard.isNull());
+		QCOMPARE(SingToNotesWindow::windowOf(clip), nullptr);
+		QCOMPARE(parent.findChildren<SingToNotesWindow*>().count(), 0);
+		QCOMPARE(int(song->tracks().size()), tracks);
+
+		// the next trigger analyses again
+		SingToNotesWindow* again = startAndWait(clip, &parent);
+		QVERIFY(again != nullptr);
+		QCOMPARE(again->notesText(), QString("Notes: 8"));
+
+		// closing the progress window is Cancel
+		SampleClip* closed = newClip(song, file);
+		QCOMPARE(SingToNotesWindow::startSingToNotes(closed, &parent), nullptr);
+		SingToNotesWindow::analysisWindow(closed)->close();
+		QCOMPARE(SingToNotesWindow::analysisWindow(closed), nullptr);
+		QThreadPool::globalInstance()->waitForDone();
+		QTest::qWait(150);
+		QCOMPARE(SingToNotesWindow::windowOf(closed), nullptr);
+
+		// the clip is deleted while it is analysed
+		SampleClip* doomed = newClip(song, file);
+		QCOMPARE(SingToNotesWindow::startSingToNotes(doomed, &parent), nullptr);
+		QPointer<QWidget> doomedProgress(SingToNotesWindow::analysisWindow(doomed));
+		delete doomed;
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QVERIFY(doomedProgress.isNull());
+		QThreadPool::globalInstance()->waitForDone();
+		QTest::qWait(150);
+
+		// the parent is deleted while it is analysed
+		auto* lone = new QWidget;
+		SampleClip* orphan = newClip(song, file);
+		QCOMPARE(SingToNotesWindow::startSingToNotes(orphan, lone), nullptr);
+		QVERIFY(SingToNotesWindow::analysisWindow(orphan) != nullptr);
+		delete lone;
+		QCOMPARE(SingToNotesWindow::analysisWindow(orphan), nullptr);
+		QThreadPool::globalInstance()->waitForDone();
+		QTest::qWait(150);
+		QCOMPARE(SingToNotesWindow::windowOf(orphan), nullptr);
+		QCOMPARE(SingToNotesWindow::startSingToNotes(orphan, &parent), nullptr);
+		QVERIFY(SingToNotesWindow::analysisWindow(orphan) != nullptr);
+		QVERIFY(startAndWait(orphan, &parent) != nullptr);
 	}
 
 	void pitch_bends_become_each_notes_own_detuning()
@@ -691,7 +837,7 @@ private slots:
 		const QString file = writeFixture(dir, "hum.wav", sung(humLine(), 6.0, 48000), 48000);
 		Song* song = Engine::getSong();
 
-		SingToNotesWindow* window = SingToNotesWindow::startSingToNotes(newClip(song, file), &parent);
+		SingToNotesWindow* window = startAndWait(newClip(song, file), &parent);
 		QVERIFY(window->curvesToAdd().empty());
 		window->findChild<QCheckBox*>()->setChecked(true);
 		const auto curves = window->curvesToAdd();
@@ -717,7 +863,7 @@ private slots:
 		}
 
 		// off: no detuning at all
-		SingToNotesWindow* plain = SingToNotesWindow::startSingToNotes(newClip(song, file), &parent);
+		SingToNotesWindow* plain = startAndWait(newClip(song, file), &parent);
 		onlyButton(plain)->click();
 		for (const Note* note : midiClipOf(lastTrack())->notes())
 		{
@@ -730,7 +876,7 @@ private slots:
 		QTemporaryDir dir;
 		QWidget parent;
 		const QString file = writeFixture(dir, "hum.wav", sung(humLine(), 6.0, 48000), 48000);
-		SingToNotesWindow* window = SingToNotesWindow::startSingToNotes(
+		SingToNotesWindow* window = startAndWait(
 			newClip(Engine::getSong(), file), &parent);
 		window->findChild<QCheckBox*>()->setChecked(true);
 		onlyButton(window)->click();

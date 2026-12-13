@@ -57,7 +57,8 @@ namespace gui
 /*!
 	\brief The notes measured from a sample clip's audible audio - with their
 		velocities and pitch bends - and one button that puts them on a new
-		instrument track. `Sing to notes` measures the clip and opens this window,
+		instrument track. `Sing to notes` measures the clip's whole audible range on
+		a worker thread behind a progress window with Cancel, then opens this window,
 		which changes nothing until its button is pressed. The window never
 		destroys itself: closing it only hides it.
 */
@@ -85,7 +86,15 @@ public:
 
 	static bool canSingToNotes( SampleClip* clip );
 	static void addSingToNotesAction( QMenu* menu, SampleClip* clip, QWidget* parent );
+	//! Returns the clip's open window, else starts the analysis (or shows the
+	//! running one) and returns nullptr: the window opens when the analysis ends.
 	static SingToNotesWindow* startSingToNotes( SampleClip* clip, QWidget* parent );
+	//! The progress window of the clip's running analysis, or nullptr.
+	static QWidget* analysisWindow( SampleClip* clip );
+	//! The clip's window that has not added its track yet, or nullptr.
+	static SingToNotesWindow* windowOf( SampleClip* clip );
+	//! The grid of combo index `index` in beats (quarter notes); 0.0 outside 0..10.
+	static double gridBeats( int index );
 
 public slots:
 	void addTrack();

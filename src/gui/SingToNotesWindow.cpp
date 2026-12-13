@@ -26,8 +26,11 @@
 #include "SingToNotesWindow.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 
 #include <QAction>
@@ -36,9 +39,13 @@
 #include <QComboBox>
 #include <QLabel>
 #include <QMenu>
+#include <QElapsedTimer>
 #include <QPointer>
+#include <QProgressBar>
 #include <QPushButton>
 #include <QSlider>
+#include <QThreadPool>
+#include <QTimer>
 #include <QVBoxLayout>
 
 #include "Engine.h"
@@ -57,15 +64,97 @@ namespace lmms::gui
 namespace
 {
 
-//! At most this much audio is measured, in seconds at the sample's own rate.
-constexpr int MaxAnalyseSeconds = 30;
-
 //! The window each clip has open (not yet added); see startSingToNotes().
 std::map<SampleClip*, QPointer<SingToNotesWindow>>& windows()
 {
 	static std::map<SampleClip*, QPointer<SingToNotesWindow>> s_windows;
 	return s_windows;
 }
+
+//! The progress window each clip's running analysis has.
+std::map<SampleClip*, QPointer<QWidget>>& analyses()
+{
+	static std::map<SampleClip*, QPointer<QWidget>> s_analyses;
+	return s_analyses;
+}
+
+//! What the worker fills; the flag is the last thing it writes.
+struct AnalysisResult
+{
+	std::vector<MidiFileNote> notes;
+	std::vector<std::vector<PitchBendPoint>> curves;
+	f_cnt_t sound = 0;
+	std::atomic<bool> done{ false };
+};
+
+//! The progress window: "Analysing... N s", a busy bar and Cancel.
+class AnalysisProgress : public QWidget
+{
+public:
+	AnalysisProgress( SampleClip* clip, QWidget* parent, std::function<void()> onDone,
+		std::shared_ptr<AnalysisResult> result ) :
+		QWidget( parent ),
+		m_clip( clip ),
+		m_onDone( std::move( onDone ) ),
+		m_result( std::move( result ) ),
+		m_timer( new QTimer( this ) )
+	{
+		setWindowTitle( SingToNotesWindow::tr( "Sing to notes" ) );
+		setWindowFlags( Qt::Window );
+		auto layout = new QVBoxLayout( this );
+		m_label = new QLabel( SingToNotesWindow::tr( "Analysing... %1 s" ).arg( 0 ), this );
+		auto bar = new QProgressBar( this );
+		bar->setRange( 0, 0 );
+		auto cancel = new QPushButton( SingToNotesWindow::tr( "Cancel" ), this );
+		layout->addWidget( m_label );
+		layout->addWidget( bar );
+		layout->addWidget( cancel );
+		connect( cancel, &QPushButton::clicked, this, [this]() { finish(); } );
+		m_elapsed.start();
+		m_timer->setInterval( 50 );
+		connect( m_timer, &QTimer::timeout, this, [this]() { tick(); } );
+		m_timer->start();
+	}
+
+	//! Leaves the registry, stops the timer and goes away; safe to call twice.
+	void finish()
+	{
+		m_timer->stop();
+		const auto it = analyses().find( m_clip );
+		if( it != analyses().end() && it->second == this )
+		{
+			analyses().erase( it );
+		}
+		hide();
+		deleteLater();
+	}
+
+protected:
+	void closeEvent( QCloseEvent* event ) override
+	{
+		finish();
+		event->accept();
+	}
+
+private:
+	void tick()
+	{
+		m_label->setText( SingToNotesWindow::tr( "Analysing... %1 s" )
+			.arg( int( m_elapsed.elapsed() / 1000 ) ) );
+		if( m_result->done.load( std::memory_order_acquire ) )
+		{
+			finish();
+			m_onDone();
+		}
+	}
+
+	SampleClip* m_clip;
+	std::function<void()> m_onDone;
+	std::shared_ptr<AnalysisResult> m_result;
+	QTimer* m_timer;
+	QLabel* m_label;
+	QElapsedTimer m_elapsed;
+};
 
 } // namespace
 
@@ -90,9 +179,17 @@ SingToNotesWindow::SingToNotesWindow( const std::vector<MidiFileNote>& notes,
 	m_strengthSlider->setRange( 0, 100 );
 	m_strengthSlider->setValue( 0 );
 	m_gridBox = new QComboBox( this );
-	m_gridBox->addItem( tr( "1/4 beat" ) );
-	m_gridBox->addItem( tr( "1/8 beat" ) );
-	m_gridBox->addItem( tr( "1/16 beat" ) );
+	m_gridBox->addItem( tr( "1/4" ) );
+	m_gridBox->addItem( tr( "1/8" ) );
+	m_gridBox->addItem( tr( "1/16" ) );
+	m_gridBox->addItem( tr( "1/32" ) );
+	m_gridBox->addItem( tr( "1/64" ) );
+	m_gridBox->addItem( tr( "1/4T" ) );
+	m_gridBox->addItem( tr( "1/8T" ) );
+	m_gridBox->addItem( tr( "1/16T" ) );
+	m_gridBox->addItem( tr( "5 per beat" ) );
+	m_gridBox->addItem( tr( "7 per beat" ) );
+	m_gridBox->addItem( tr( "9 per beat" ) );
 	m_gridBox->setCurrentIndex( 2 );
 	m_bendBox = new QCheckBox( tr( "Pitch bends" ), this );
 	m_bendBox->setChecked( false );
@@ -134,10 +231,8 @@ bool SingToNotesWindow::pitchBends() const { return m_bendBox->isChecked(); }
 
 std::vector<MidiFileNote> SingToNotesWindow::notesToAdd() const
 {
-	constexpr double grids[3] = { 0.25, 0.125, 0.0625 };
-	const int index = std::clamp( gridIndex(), 0, 2 );
 	const auto quantized = quantizeNotes( m_notes,
-		double( Engine::getSong()->getTempo() ), grids[index],
+		double( Engine::getSong()->getTempo() ), gridBeats( gridIndex() ),
 		double( strength() ) / 100.0 );
 	return quantized ? *quantized : std::vector<MidiFileNote>();
 }
@@ -171,6 +266,55 @@ void SingToNotesWindow::addSingToNotesAction( QMenu* menu, SampleClip* clip,
 		[clip, parent]() { startSingToNotes( clip, parent ); } );
 }
 
+double SingToNotesWindow::gridBeats( int index )
+{
+	switch( index )
+	{
+		case 0: return 1.0;
+		case 1: return 0.5;
+		case 2: return 0.25;
+		case 3: return 0.125;
+		case 4: return 0.0625;
+		case 5: return 2.0 / 3.0;
+		case 6: return 1.0 / 3.0;
+		case 7: return 1.0 / 6.0;
+		case 8: return 1.0 / 5.0;
+		case 9: return 1.0 / 7.0;
+		case 10: return 1.0 / 9.0;
+		default: return 0.0;
+	}
+}
+
+QWidget* SingToNotesWindow::analysisWindow( SampleClip* clip )
+{
+	const auto it = analyses().find( clip );
+	if( clip == nullptr || it == analyses().end() )
+	{
+		return nullptr;
+	}
+	if( !it->second )
+	{
+		analyses().erase( it );
+		return nullptr;
+	}
+	return it->second;
+}
+
+SingToNotesWindow* SingToNotesWindow::windowOf( SampleClip* clip )
+{
+	const auto it = windows().find( clip );
+	if( clip == nullptr || it == windows().end() )
+	{
+		return nullptr;
+	}
+	if( !it->second )
+	{
+		windows().erase( it );
+		return nullptr;
+	}
+	return it->second;
+}
+
 SingToNotesWindow* SingToNotesWindow::startSingToNotes( SampleClip* clip,
 	QWidget* parent )
 {
@@ -180,23 +324,27 @@ SingToNotesWindow* SingToNotesWindow::startSingToNotes( SampleClip* clip,
 	}
 
 	// One window per clip, until it has added its track.
-	const auto existing = windows().find( clip );
-	if( existing != windows().end() )
+	if( SingToNotesWindow* existing = windowOf( clip ) )
 	{
-		if( existing->second )
-		{
-			existing->second->show();
-			existing->second->raise();
-			return existing->second;
-		}
-		windows().erase( existing );
+		existing->show();
+		existing->raise();
+		return existing;
 	}
 
-	// The audible range of the sample, as SampleTrack::play maps it.
+	// One analysis per clip while it runs.
+	if( QWidget* running = analysisWindow( clip ) )
+	{
+		running->show();
+		running->raise();
+		return nullptr;
+	}
+
+	// Everything the clip and the song say is read now, on the GUI thread; the
+	// audible range of the sample, as SampleTrack::play maps it.
 	const Sample& sample = clip->sample();
+	const std::shared_ptr<const SampleBuffer> buffer = sample.shareBuffer();
 	const int rate = sample.sampleRate();
 	const f_cnt_t size = sample.sampleSize();
-	const SampleFrame* data = sample.data();
 	const double framesPerTick = double( Engine::framesPerTick( rate ) );
 	const int offset = clip->startTimeOffset().getTicks();
 	const f_cnt_t first = std::min( size,
@@ -204,63 +352,82 @@ SingToNotesWindow* SingToNotesWindow::startSingToNotes( SampleClip* clip,
 	const double endFrames = std::max( 0.0,
 		( clip->length().getTicks() - offset ) * framesPerTick );
 	const f_cnt_t end = std::clamp( f_cnt_t( endFrames ), first, size );
+	const double ticksPerSecond = double( DefaultTicksPerBar )
+		* double( Engine::getSong()->getTempo() ) / 240.0;
+	const int clipTicks = clip->startPosition().getTicks() + std::max( 0, offset );
+	const QString trackName = clip->getName() + " (sung)";
 
-	// The first sound: -60 dBFS on either channel.
-	f_cnt_t sound = end;
-	for( f_cnt_t i = first; i < end; ++i )
+	auto result = std::make_shared<AnalysisResult>();
+	const QPointer<SampleClip> guard( clip );
+
+	// Back on the GUI thread, the analysis is over: open the window.
+	auto onDone = [result, guard, clip, parent, first, rate, clipTicks, ticksPerSecond, trackName]()
 	{
-		if( std::abs( data[i][0] ) >= 1.0f / 1024.0f
-			|| std::abs( data[i][1] ) >= 1.0f / 1024.0f )
+		if( !guard )
 		{
-			sound = i;
-			break;
+			return;
 		}
-	}
-
-	std::vector<MidiFileNote> notes;
-	std::vector<std::vector<PitchBendPoint>> curves;
-	if( sound < end )
-	{
-		const f_cnt_t frames = std::min( end - sound,
-			f_cnt_t( MaxAnalyseSeconds ) * f_cnt_t( rate ) );
-		const auto track = estimatePitchTrack( data + sound, frames, rate );
-		if( track )
+		// Into song seconds; the curves stay relative to their notes.
+		const double shift = double( clipTicks ) / ticksPerSecond
+			+ double( result->sound - first ) / rate;
+		for( auto& note : result->notes )
 		{
-			notes = notesFromPitchTrack( *track, 100.0, 0.05, 0.05 );
-			curves = pitchBendCurves( *track, notes );
-			const auto velocities = noteVelocitiesFromLoudness(
-				data + sound, frames, rate, notes );
-			if( velocities && velocities->size() == notes.size() )
+			note.start += shift;
+		}
+		auto window = new SingToNotesWindow( result->notes, result->curves,
+			trackName, parent );
+		windows()[clip] = window;
+		// The window goes away with its clip, which includes a cleared song.
+		QObject::connect( clip, &QObject::destroyed, window, &QObject::deleteLater );
+		QObject::connect( clip, &QObject::destroyed, window,
+			[clip]() { windows().erase( clip ); } );
+		window->show();
+	};
+
+	auto progress = new AnalysisProgress( clip, parent, onDone, result );
+	analyses()[clip] = progress;
+	// A deleted clip (or cleared song) ends the analysis like Cancel does.
+	QObject::connect( clip, &QObject::destroyed, progress,
+		[progress]() { progress->finish(); } );
+	progress->show();
+
+	QThreadPool::globalInstance()->start( [buffer, first, end, rate, result]()
+	{
+		const SampleFrame* data = buffer->data();
+		f_cnt_t sound = end;
+		for( f_cnt_t i = first; i < end; ++i )
+		{
+			if( std::abs( data[i][0] ) >= 1.0f / 1024.0f
+				|| std::abs( data[i][1] ) >= 1.0f / 1024.0f )
 			{
-				for( std::size_t i = 0; i < notes.size(); ++i )
+				sound = i;
+				break;
+			}
+		}
+		result->sound = sound;
+
+		if( sound < end )
+		{
+			const f_cnt_t frames = end - sound;
+			const auto track = estimatePitchTrack( data + sound, frames, rate );
+			if( track )
+			{
+				result->notes = notesFromPitchTrack( *track, 100.0, 0.05, 0.05 );
+				result->curves = pitchBendCurves( *track, result->notes );
+				const auto velocities = noteVelocitiesFromLoudness(
+					data + sound, frames, rate, result->notes );
+				if( velocities && velocities->size() == result->notes.size() )
 				{
-					notes[i].velocity = ( *velocities )[i];
+					for( std::size_t i = 0; i < result->notes.size(); ++i )
+					{
+						result->notes[i].velocity = ( *velocities )[i];
+					}
 				}
 			}
-
-			// Into song seconds; the curves stay relative to their notes.
-			const double ticksPerSecond = double( DefaultTicksPerBar )
-				* double( Engine::getSong()->getTempo() ) / 240.0;
-			const double shift
-				= double( clip->startPosition().getTicks() + std::max( 0, offset ) )
-					/ ticksPerSecond
-				+ double( sound - first ) / rate;
-			for( auto& note : notes )
-			{
-				note.start += shift;
-			}
 		}
-	}
-
-	auto window = new SingToNotesWindow( notes, curves,
-		clip->getName() + " (sung)", parent );
-	windows()[clip] = window;
-	// The window goes away with its clip, which includes a cleared song.
-	QObject::connect( clip, &QObject::destroyed, window, &QObject::deleteLater );
-	QObject::connect( clip, &QObject::destroyed, window,
-		[clip]() { windows().erase( clip ); } );
-	window->show();
-	return window;
+		result->done.store( true, std::memory_order_release );
+	} );
+	return nullptr;
 }
 
 void SingToNotesWindow::addTrack()
