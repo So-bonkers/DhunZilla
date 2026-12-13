@@ -47,6 +47,7 @@ SET(LMMS_SRCS
 	gui/SidecarProgressWindow.cpp
 	gui/SimilarSamplesWindow.cpp
 	gui/SingToNotesWindow.cpp
+	gui/SplitAndTranscribeWindow.cpp
 	gui/StemSplitProgressWindow.cpp
 	gui/StringPairDrag.cpp
 	gui/SubWindow.cpp

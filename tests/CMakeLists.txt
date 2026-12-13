@@ -46,6 +46,7 @@ set(LMMS_TESTS
 	src/core/SimilarSamplesWindowTest.cpp
 	src/core/SingToNotesWindowTest.cpp
 	src/core/SongLoadTest.cpp
+	src/core/SplitAndTranscribeWindowTest.cpp
 	src/core/StemBundleTest.cpp
 	src/core/StemImportTest.cpp
 	src/core/StemIntegrityTest.cpp

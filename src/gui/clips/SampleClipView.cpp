@@ -45,6 +45,7 @@
 #include "SampleThumbnailRenderer.h"
 #include "SingToNotesWindow.h"
 #include "Song.h"
+#include "SplitAndTranscribeWindow.h"
 #include "StemSplitProgressWindow.h"
 #include "StringPairDrag.h"
 #include "TrackContainerView.h"
@@ -179,6 +180,7 @@ void SampleClipView::constructContextMenu(QMenu* cm)
 
 	StemSplitProgressWindow::addSplitStemsAction(cm, m_clip, this);
 	AudioToMidiProgressWindow::addAudioToMidiAction(cm, m_clip, this);
+	SplitAndTranscribeWindow::addSplitAndTranscribeAction(cm, m_clip, this);
 
 	cm->addSeparator();
 

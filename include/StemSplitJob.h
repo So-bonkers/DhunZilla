@@ -32,6 +32,7 @@
 #include <QString>
 #include <QTimer>
 
+#include "StemBundle.h"
 #include "lmms_export.h"
 
 namespace lmms {
@@ -86,6 +87,12 @@ public:
 	void start();
 	bool running() const;
 
+	//! The stems of the bundle the done snapshot named, as loadStemBundle()
+	//! returned them (sorted by name, absolute files). Set after the stem tracks
+	//! were added and before finished() is emitted; empty before the job is done
+	//! and after a failure.
+	const std::vector<StemBundleEntry>& stems() const;
+
 signals:
 	//! A non-terminal snapshot carried a numeric progress.
 	void progress(int percent);
@@ -112,6 +119,7 @@ private:
 	QTimer m_pollTimer;
 	QElapsedTimer m_clock;
 	QString m_jobId;
+	std::vector<StemBundleEntry> m_stems;
 };
 
 } // namespace ai

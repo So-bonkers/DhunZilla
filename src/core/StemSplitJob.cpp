@@ -121,6 +121,11 @@ bool StemSplitJob::running() const
 	return m_running;
 }
 
+const std::vector<StemBundleEntry>& StemSplitJob::stems() const
+{
+	return m_stems;
+}
+
 void StemSplitJob::submit()
 {
 	// "audio_path" is the sidecar's one parameter for a separate job, and it
@@ -228,7 +233,9 @@ void StemSplitJob::poll()
 			failWith(loadError);
 			return;
 		}
-		succeedWith(addStemTracks(*bundle, Engine::getSong()));
+		const int added = addStemTracks(*bundle, Engine::getSong());
+		m_stems = bundle->stems;
+		succeedWith(added);
 		return;
 	}
 
