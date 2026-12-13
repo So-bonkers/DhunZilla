@@ -60,6 +60,12 @@ namespace gui
 {
 
 SidecarProgressWindow::SidecarProgressWindow(const QString& title, QWidget* parent)
+	: SidecarProgressWindow(title, parent, Form::Full)
+{
+}
+
+SidecarProgressWindow::SidecarProgressWindow(const QString& title, QWidget* parent,
+	Form form)
 	: QWidget(parent),
 	m_stepLabel(nullptr),
 	m_percentLabel(nullptr),
@@ -73,26 +79,41 @@ SidecarProgressWindow::SidecarProgressWindow(const QString& title, QWidget* pare
 
 	auto layout = new QVBoxLayout(this);
 	layout->setContentsMargins(8, 8, 8, 8);
-	// All three lines are there from the start, the empty ones too, so that the
-	// layout never jumps once a job reports, and none of them is ever hidden.
-	// Their texts come from the sidecar, so none is ever read as markup.
-	m_stepLabel = new QLabel(this);
+	// Every line is there from the start, the empty ones too, so that the layout
+	// never jumps once a job reports, and none of them is ever hidden. Their texts
+	// come from the sidecar, so none is ever read as markup.
+	if (form == Form::Full)
+	{
+		m_stepLabel = new QLabel(this);
+		m_stepLabel->setTextFormat(Qt::PlainText);
+		layout->addWidget(m_stepLabel);
+	}
 	m_percentLabel = new QLabel(QStringLiteral("0%"), this);
 	m_errorLabel = new QLabel(this);
-	for (QLabel* label : {m_stepLabel, m_percentLabel, m_errorLabel})
+	for (QLabel* label : {m_percentLabel, m_errorLabel})
 	{
 		label->setTextFormat(Qt::PlainText);
 		layout->addWidget(label);
 	}
-	// One row under the lines: Start left of Cancel, and only those two.
-	auto row = new QHBoxLayout();
-	m_startButton = new QPushButton(tr("Start"), this);
 	auto cancelButton = new QPushButton(tr("Cancel"), this);
-	row->addWidget(m_startButton);
-	row->addWidget(cancelButton);
-	layout->addLayout(row);
-	connect(m_startButton, &QPushButton::clicked, this, &SidecarProgressWindow::startRequested);
 	connect(cancelButton, &QPushButton::clicked, this, &SidecarProgressWindow::cancel);
+	if (form == Form::Full)
+	{
+		// One row under the lines: Start left of Cancel, and only those two.
+		auto row = new QHBoxLayout();
+		m_startButton = new QPushButton(tr("Start"), this);
+		row->addWidget(m_startButton);
+		row->addWidget(cancelButton);
+		layout->addLayout(row);
+		connect(m_startButton, &QPushButton::clicked, this,
+			&SidecarProgressWindow::startRequested);
+	}
+	else
+	{
+		// No steps, nothing to start by hand: the Cancel button sits under the
+		// two lines as an item of the window's own layout.
+		layout->addWidget(cancelButton);
+	}
 }
 
 QString SidecarProgressWindow::percentText() const
@@ -112,7 +133,12 @@ bool SidecarProgressWindow::hasJob() const
 
 void SidecarProgressWindow::setStepText(const QString& text)
 {
-	m_stepLabel->setText(text);
+	// A Form::CancelOnly window has no step line to write into: it says nothing
+	// about steps at all, so there is nothing here to do or to create.
+	if (m_stepLabel)
+	{
+		m_stepLabel->setText(text);
+	}
 }
 
 void SidecarProgressWindow::openOrRaise()

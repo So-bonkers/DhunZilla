@@ -71,8 +71,11 @@ namespace gui
 
 	One step line, one percent line, one error line and a Start/Cancel row, in its
 	own non-modal window next to its parent, so that the user keeps working while
-	the sidecar runs. Which job that is and what starting it means are the derived
-	window's: `adoptJob()` takes over anything reporting `progress(int)`,
+	the sidecar runs. A job that is already under way before its window is on
+	screen, with no steps to name and nothing to start by hand, takes the smaller
+	`Form::CancelOnly` instead: the two lines and one Cancel button. Which job that
+	is and what starting it means are the derived window's: `adoptJob()` takes over
+	anything reporting `progress(int)`,
 	`failed(const QString&)` and `finished(int)` and stopping its polling through
 	`setPollInterval( int )`, and `startRequested()` asks the derived window to
 	start one. The base owns that job and lets go of it - and only of it - when the
@@ -85,8 +88,8 @@ class LMMS_EXPORT SidecarProgressWindow : public QWidget
 	Q_OBJECT
 
 public:
-	//! Shows nothing - `openOrRaise()` does. The title is the window's own; the
-	//! lines and the two buttons are the same in every window.
+	//! Shows nothing - `openOrRaise()` does. Builds `Form::Full`; the title is the
+	//! window's own, its lines and buttons the same in every window of that form.
 	explicit SidecarProgressWindow( const QString& title, QWidget* parent = nullptr );
 
 	//! The text of the one percent line - what the user sees, not a copy.
@@ -136,6 +139,21 @@ signals:
 	void startRequested();
 
 protected:
+	//! What the window of this job looks like - see the two constructors.
+	enum class Form { Full, CancelOnly };
+
+	/*!
+		\brief Builds a window of `form`; shows nothing, as the other constructor.
+
+		`Form::Full` is the three lines and the Start/Cancel row. `Form::CancelOnly`
+		is the percent line, the error line and one Cancel button directly under
+		them - what a job needs that is started from a menu item and has no steps to
+		name - and leaves `m_stepLabel` and `m_startButton` null, so that
+		`setStepText()` writes nothing and no click can ask for a start. Everything
+		else, the job above all, is the same in both forms.
+	*/
+	SidecarProgressWindow( const QString& title, QWidget* parent, Form form );
+
 	/*!
 		\brief Takes over `job`: first gives up the job still held, then listens.
 
@@ -153,7 +171,9 @@ protected:
 
 	void closeEvent( QCloseEvent* event ) override;
 
-	// The three lines, in the order they appear on screen.
+	// The lines and the Start button, in the order they appear on screen; a
+	// Form::CancelOnly window has no step line and no Start, and leaves those two
+	// members null.
 	QLabel* m_stepLabel;
 	QLabel* m_percentLabel;
 	QLabel* m_errorLabel;
