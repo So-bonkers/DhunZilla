@@ -28,6 +28,7 @@ set(LMMS_TESTS
 	src/core/Loudness1770Test.cpp
 	src/core/MathTest.cpp
 	src/core/MidiFileReaderTest.cpp
+	src/core/MixAnalysisTest.cpp
 	src/core/MixerCreateChannelTest.cpp
 	src/core/NoteImportTest.cpp
 	src/core/NotesFromPitchTrackTest.cpp
