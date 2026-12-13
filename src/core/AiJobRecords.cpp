@@ -114,7 +114,10 @@ QList<QDomElement> jobElements(const QDomElement& aidata)
 // The record a <job> element describes, read exactly as stored: a missing
 // attribute gives an empty string, a nonsense value comes back as that
 // nonsense value. The direct <out> children give the output files in document
-// order; an <out> whose "file" attribute is missing or empty is skipped.
+// order; an <out> whose "file" attribute is missing or empty is skipped. The
+// direct <result> children - wherever they stand among the other children -
+// give the results by name; one without a "name", or with an empty one, is
+// skipped, and of several of one name the last in document order wins.
 AiJobRecord recordFromElement(const QDomElement& job)
 {
 	AiJobRecord record;
@@ -133,13 +136,26 @@ AiJobRecord recordFromElement(const QDomElement& job)
 			record.outputFiles << file;
 		}
 	}
+	for (QDomElement result = job.firstChildElement("result"); !result.isNull();
+		result = result.nextSiblingElement("result"))
+	{
+		const QString name = result.attribute("name");
+		if (name.isEmpty())
+		{
+			continue;
+		}
+		// insert() replaces, so the last child of a repeated name is the one
+		// that stands, an absent "value" attribute included
+		record.results.insert(name, result.attribute("value"));
+	}
 	return record;
 }
 
 // The <job> element of `record`: the "id", "kind" and "created" attributes
 // always, "backend", "model" and "source" only where the member is not empty,
-// and one <out file="..."> child per output file, in the order of the list.
-// File names are stored verbatim.
+// one <out file="..."> child per output file, in the order of the list, and one
+// <result name=".." value=".."> child per result, after all of those. File
+// names, result names and result values are stored verbatim.
 QDomElement elementForRecord(QDomDocument& owner, const AiJobRecord& record)
 {
 	QDomElement job = owner.createElement("job");
@@ -163,6 +179,17 @@ QDomElement elementForRecord(QDomDocument& owner, const AiJobRecord& record)
 		QDomElement out = owner.createElement("out");
 		out.setAttribute("file", file);
 		job.appendChild(out);
+	}
+	// one <result> per result, after every <out>, in the map's own name order -
+	// an empty map writes none of them at all. Both attributes are always
+	// written, an empty value as value=""; names and values are stored verbatim.
+	for (auto it = record.results.constBegin(); it != record.results.constEnd();
+		++it)
+	{
+		QDomElement result = owner.createElement("result");
+		result.setAttribute("name", it.key());
+		result.setAttribute("value", it.value());
+		job.appendChild(result);
 	}
 	return job;
 }
@@ -252,6 +279,16 @@ bool addAiJobRecord(Song* song, const AiJobRecord& record, QString* error)
 		if (record.outputFiles.at(i).isEmpty())
 		{
 			reportError(error, QStringLiteral("job output file %1 must not be empty").arg(i + 1));
+			return false;
+		}
+	}
+	// the last rule: nothing else about a result name or value is validated
+	for (auto it = record.results.constBegin(); it != record.results.constEnd();
+		++it)
+	{
+		if (it.key().isEmpty())
+		{
+			reportError(error, QStringLiteral("job result name must not be empty"));
 			return false;
 		}
 	}

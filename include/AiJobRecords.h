@@ -29,6 +29,7 @@
 #include <optional>
 #include <vector>
 
+#include <QMap>
 #include <QString>
 #include <QStringList>
 
@@ -39,9 +40,12 @@ namespace lmms {
 class Song;
 
 // One AI job: what ran, with which backend and model version, over which
-// source file, producing which output files. `id`, `kind` and `created`
-// describe the record, `backend`, `modelVersion` and `sourceFile` are
-// optional (empty means "not recorded"), and `outputFiles` may be empty.
+// source file, producing which output files, and what it found out. `id`,
+// `kind` and `created` describe the record, `backend`, `modelVersion` and
+// `sourceFile` are optional (empty means "not recorded"), `outputFiles` may be
+// empty, and `results` holds the job's named answers - a name to its value,
+// sorted by name, with at most one value per name and no interpretation of
+// either.
 struct AiJobRecord
 {
 	QString id;
@@ -51,6 +55,7 @@ struct AiJobRecord
 	QString created;
 	QString sourceFile;
 	QStringList outputFiles;
+	QMap<QString, QString> results;
 };
 
 /**

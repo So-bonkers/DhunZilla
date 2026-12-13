@@ -792,6 +792,410 @@ private slots:
 		QVERIFY(jobElementById(lastSongChild(parseProject(out)), "j9").isNull());
 	}
 
+	// A record with two output files and four results inserted in a scrambled
+	// order is written as exactly four <result name=".." value=".."/> children,
+	// after both <out> children, in the map's own name order, with value=""
+	// written for the empty value. Added to a loaded song, saved with
+	// saveProjectFile() into a real project file and loaded from it again, every
+	// result of every record reads back identically and stands in the same place;
+	// names and values are stored verbatim. Replacing a record by its id replaces
+	// its results as a whole and never rewrites another record's results.
+	void results_survive_a_save_and_a_reload_of_a_real_project()
+	{
+		const QString project = writeProject("results_round_trip.mmp", resultAiDataXml());
+		QVERIFY(!project.isEmpty());
+		Engine::getSong()->loadProject(project);
+		Song* song = Engine::getSong();
+
+		// a record without any <result> child loads with an empty map
+		const auto plainBefore = findAiJobRecord(song, "plain");
+		QVERIFY(plainBefore.has_value());
+		QVERIFY(plainBefore->results.isEmpty());
+
+		const AiJobRecord four = fourResultsRecord("j9");
+		const AiJobRecord verbatim = verbatimResultsRecord("j-verbatim");
+		QString error = "untouched";
+		QVERIFY(addAiJobRecord(song, four, &error));
+		QVERIFY(addAiJobRecord(song, verbatim, &error));
+		// a successful add leaves *error alone
+		QCOMPARE(error, QString("untouched"));
+
+		// the four results stand after both <out> children, in the map's own
+		// order - "Beta" before "alpha" - and nothing but the two attributes
+		const QDomElement job = jobElementById(song->aiData(), "j9");
+		QVERIFY(!job.isNull());
+		QCOMPARE(childTags(job),
+			QStringList() << "out" << "out" << "result" << "result" << "result"
+				<< "result");
+		assertWrittenResults(job, QStringList() << "Beta" << "alpha" << "bpm" << "zeta",
+			QStringList() << "one & two" << "A minor" << "" << "9");
+
+		const QList<AiJobRecord> before = recordList(song);
+		QCOMPARE(before.size(), 4);
+		const QDomElement stored = song->aiData();
+
+		const QString out = m_dir.filePath("results_round_trip_out.mmp");
+		QVERIFY(song->saveProjectFile(out));
+
+		const QDomElement savedAiData = lastSongChild(parseProject(out));
+		QCOMPARE(savedAiData.tagName(), QString("aidata"));
+		// up to the whitespace the writer adds, the saved <aidata> is exactly
+		// what was stored - the results, and the ones nested in <params> and in
+		// the decoy <job>, none of which are results, all included
+		QVERIFY(nodesEqual(stored, savedAiData, true));
+		assertWrittenResults(jobElementById(savedAiData, "j9"),
+			QStringList() << "Beta" << "alpha" << "bpm" << "zeta",
+			QStringList() << "one & two" << "A minor" << "" << "9");
+		// the verbatim names and values are what the writer was given, escaping
+		// and all
+		assertWrittenResults(jobElementById(savedAiData, "j-verbatim"),
+			verbatimResultsNames(), verbatimResultsValues());
+
+		song->loadProject(out);
+		const QList<AiJobRecord> after = recordList(song);
+		QCOMPARE(after.size(), before.size());
+		for (int i = 0; i < before.size(); ++i)
+		{
+			QVERIFY(recordsEqual(before.at(i), after.at(i)));
+			QCOMPARE(before.at(i).results, after.at(i).results);
+		}
+		// and they came back in the same place in the file
+		QVERIFY(nodesEqual(stored, song->aiData(), true));
+		assertWrittenResults(jobElementById(song->aiData(), "j9"),
+			QStringList() << "Beta" << "alpha" << "bpm" << "zeta",
+			QStringList() << "one & two" << "A minor" << "" << "9");
+		const QDomElement reloadedPlain = jobElementById(song->aiData(), "plain");
+		QVERIFY(!reloadedPlain.isNull());
+		QCOMPARE(resultElements(reloadedPlain).size(), 0);
+		QVERIFY(findAiJobRecord(song, "plain")->results.isEmpty());
+
+		// replacing a record by its id replaces its results as a whole: the ones
+		// stored under the old element are gone with it, the new ones are there,
+		// and the element keeps its position
+		const QDomElement beforeReplacement = song->aiData();
+		const int positionBefore = elementIndex(beforeReplacement,
+			jobElementById(beforeReplacement, "j9"));
+		AiJobRecord replacement = minimalRecord("j9");
+		replacement.results.insert("key", "C major");
+		QVERIFY(addAiJobRecord(song, replacement, &error));
+		QCOMPARE(error, QString("untouched"));
+
+		const auto replaced = findAiJobRecord(song, "j9");
+		QVERIFY(replaced.has_value());
+		QCOMPARE(replaced->results.size(), 1);
+		QMap<QString, QString> oneResult;
+		oneResult.insert("key", "C major");
+		QCOMPARE(replaced->results, oneResult);
+		const QDomElement afterReplacement = song->aiData();
+		QCOMPARE(elementIndex(afterReplacement, jobElementById(afterReplacement, "j9")),
+			positionBefore);
+		QCOMPARE(storedIds(afterReplacement), storedIds(beforeReplacement));
+		QCOMPARE(childTags(jobElementById(afterReplacement, "j9")),
+			QStringList() << "result");
+
+		// the records with another id were never rewritten, results included
+		QVERIFY(nodesEqual(jobElementById(beforeReplacement, "messy"),
+			jobElementById(afterReplacement, "messy")));
+		QVERIFY(nodesEqual(jobElementById(beforeReplacement, "j-verbatim"),
+			jobElementById(afterReplacement, "j-verbatim")));
+		QCOMPARE(resultElements(jobElementById(afterReplacement, "messy")).size(), 10);
+		QCOMPARE(findAiJobRecord(song, "j-verbatim")->results, verbatim.results);
+	}
+
+	// An empty results map writes no <result> element at all: the <job> element
+	// carries exactly the attributes and the children it carries today, the saved
+	// file holds no <result> anywhere, and the record loads again with an empty
+	// map. One entry writes exactly one element.
+	void empty_results_write_no_result_element()
+	{
+		const QString project = writeProject("empty_results.mmp", QString());
+		QVERIFY(!project.isEmpty());
+		Engine::getSong()->loadProject(project);
+		Song* song = Engine::getSong();
+
+		const AiJobRecord full = fullRecord("j9");
+		const AiJobRecord minimal = minimalRecord("j.min-1");
+		QVERIFY(full.results.isEmpty());
+		QVERIFY(addAiJobRecord(song, full, nullptr));
+		QVERIFY(addAiJobRecord(song, minimal, nullptr));
+
+		// the same element as before this package: six attributes and the two
+		// <out> children, with no <result> among them
+		const QDomElement fullJob = jobElementById(song->aiData(), "j9");
+		QVERIFY(!fullJob.isNull());
+		QCOMPARE(fullJob.attributes().count(), 6);
+		QCOMPARE(fullJob.childNodes().count(), 2);
+		QCOMPARE(childTags(fullJob), QStringList() << "out" << "out");
+		QVERIFY(fullJob.firstChildElement("result").isNull());
+		// and the minimal one is still three attributes and no child at all
+		const QDomElement minimalJob = jobElementById(song->aiData(), "j.min-1");
+		QVERIFY(!minimalJob.isNull());
+		QCOMPARE(minimalJob.attributes().count(), 3);
+		QCOMPARE(minimalJob.childNodes().count(), 0);
+		QVERIFY(minimalJob.firstChildElement().isNull());
+
+		QVERIFY(findAiJobRecord(song, "j9")->results.isEmpty());
+		QVERIFY(findAiJobRecord(song, "j.min-1")->results.isEmpty());
+
+		const QString noneOnDisk = m_dir.filePath("empty_results_out.mmp");
+		QVERIFY(song->saveProjectFile(noneOnDisk));
+		QCOMPARE(resultElementCount(lastSongChild(parseProject(noneOnDisk))), 0);
+
+		// a project of the old shape loads with an empty map for every record
+		song->loadProject(noneOnDisk);
+		const QList<AiJobRecord> oldShape = recordList(song);
+		QCOMPARE(oldShape.size(), 2);
+		for (const AiJobRecord& record : oldShape)
+		{
+			QVERIFY(record.results.isEmpty());
+		}
+
+		// one entry writes exactly one element, next to the <out> children
+		AiJobRecord one = minimalRecord("j.one");
+		one.outputFiles << "stems/bass.wav";
+		one.results.insert("key", "A minor");
+		QVERIFY(addAiJobRecord(song, one, nullptr));
+		const QDomElement oneJob = jobElementById(song->aiData(), "j.one");
+		QVERIFY(!oneJob.isNull());
+		QCOMPARE(childTags(oneJob), QStringList() << "out" << "result");
+		assertWrittenResults(oneJob, QStringList() << "key", QStringList() << "A minor");
+
+		const QString oneOnDisk = m_dir.filePath("one_result_out.mmp");
+		QVERIFY(song->saveProjectFile(oneOnDisk));
+		const QDomElement savedAiData = lastSongChild(parseProject(oneOnDisk));
+		QCOMPARE(resultElementCount(savedAiData), 1);
+		song->loadProject(oneOnDisk);
+		QVERIFY(findAiJobRecord(song, "j9")->results.isEmpty());
+		QVERIFY(findAiJobRecord(song, "j.min-1")->results.isEmpty());
+		const auto oneAgain = findAiJobRecord(song, "j.one");
+		QVERIFY(oneAgain.has_value());
+		QCOMPARE(oneAgain->results.size(), 1);
+		QCOMPARE(oneAgain->results, one.results);
+	}
+
+	// Reading takes the direct <result> children of a <job> wherever they stand
+	// among its children: before, between and after the <out> children and the
+	// unknown elements alike. A <result> without a name, or with an empty one, is
+	// skipped and never gives an entry under an empty key; one without a "value"
+	// attribute reads as an empty string; and of several children of one name the
+	// last one in document order wins completely - including winning with an
+	// empty value over a non-empty one. A <result> that is not a direct child of
+	// the <job> is never read, and reading changes nothing at all.
+	void duplicate_result_names_the_last_one_wins()
+	{
+		const QString project = writeProject("duplicate_results.mmp", resultAiDataXml());
+		QVERIFY(!project.isEmpty());
+		Engine::getSong()->loadProject(project);
+		Song* song = Engine::getSong();
+
+		const QDomElement before = song->aiData();
+		const QDomElement messyJob = jobElementById(before, "messy");
+		QVERIFY(!messyJob.isNull());
+		// as loaded: ten direct <result> children among the other children, in
+		// the document order of the fixture, none of them sorted away
+		QCOMPARE(childTags(messyJob), QStringList()
+			<< "result" << "out" << "result" << "result" << "params" << "result"
+			<< "result" << "result" << "out" << "result" << "result" << "result"
+			<< "unknown" << "result" << "job");
+		const QList<QDomElement> written = resultElements(messyJob);
+		QCOMPARE(written.size(), 10);
+		QCOMPARE(written.at(0).attribute("name"), QString("aaa-before"));
+		QCOMPARE(written.at(9).attribute("name"), QString("zzz-after"));
+		// both children of a repeated name are still in the file, the earlier one
+		// of the "key" pair still without a "value" attribute, the later one of
+		// the "mode" pair still without one
+		QCOMPARE(written.at(5).attribute("name"), QString("key"));
+		QCOMPARE(written.at(6).attribute("name"), QString("key"));
+		QVERIFY(!written.at(5).hasAttribute("value"));
+		QCOMPARE(written.at(6).attribute("value"), QString("A minor"));
+		QCOMPARE(written.at(2).attribute("value"), QString("ionian"));
+		QVERIFY(!written.at(7).hasAttribute("value"));
+		// and the child with an explicitly empty value still has that attribute
+		QCOMPARE(written.at(8).attribute("name"), QString("empty value"));
+		QVERIFY(written.at(8).hasAttribute("value"));
+		QCOMPARE(written.at(8).attribute("value"), QString());
+
+		const auto messy = findAiJobRecord(song, "messy");
+		QVERIFY(messy.has_value());
+		const QMap<QString, QString> expected = messyResults();
+		QCOMPARE(messy->results, expected);
+		// the map is sorted by name, in QMap's own order
+		QCOMPARE(messy->results.keys(), QStringList() << "aaa-before" << "empty value"
+			<< "key" << "mid" << "mode" << "zzz-after");
+
+		// read from before the <out> children, between them and after everything
+		QCOMPARE(messy->results.value("aaa-before"), QString("first"));
+		QCOMPARE(messy->results.value("mid"), QString("between the outs"));
+		QCOMPARE(messy->results.value("zzz-after"), QString("last"));
+
+		// of the two "key" children the later one won, value and all, and of the
+		// two "mode" children the later one won with an empty value over the
+		// earlier "ionian" - the entry is there, and it is empty
+		QCOMPARE(messy->results.value("key"), QString("A minor"));
+		QVERIFY(messy->results.contains("mode"));
+		QCOMPARE(messy->results.value("mode"), QString());
+		// the explicitly empty value reads as the same empty string
+		QCOMPARE(messy->results.value("empty value"), QString());
+
+		// a <result> with no name and one with an empty name are both skipped,
+		// and no entry under an empty key was ever produced
+		QCOMPARE(messy->results.size(), 6);
+		QVERIFY(!messy->results.contains(QString()));
+		for (auto it = messy->results.constBegin(); it != messy->results.constEnd();
+			++it)
+		{
+			QVERIFY(!it.key().isEmpty());
+		}
+
+		// a <result> deeper than the record is never read: neither the one in
+		// <params> nor the one in the decoy <job>, and both stay in the file
+		QVERIFY(!messy->results.contains("nested"));
+		QVERIFY(!messy->results.contains("inside_a_decoy"));
+		QCOMPARE(messyJob.firstChildElement("params").firstChildElement("result")
+			.attribute("name"), QString("nested"));
+		QCOMPARE(jobElementById(messyJob, "in_job").firstChildElement("result")
+			.attribute("value"), QString("no"));
+		QCOMPARE(resultElementCount(messyJob), 12);
+
+		// the record with no <result> child at all gives an empty map
+		const auto plain = findAiJobRecord(song, "plain");
+		QVERIFY(plain.has_value());
+		QCOMPARE(plain->results, messyResultsEmpty());
+
+		// reading validated nothing - a record whose attributes are none of its
+		// business still reads - and changed nothing at all, in either direction
+		const QDomElement messyElement = jobElementById(before, "messy");
+		QCOMPARE(messy->kind, messyElement.attribute("kind"));
+		QCOMPARE(messy->results, findAiJobRecord(song, "messy")->results);
+		QVERIFY(nodesEqual(before, song->aiData()));
+		QVERIFY(nodesEqual(parseAiData(resultAiDataXml()), song->aiData()));
+	}
+
+	// An empty result name is rejected with exactly
+	// "job result name must not be empty" - and that rule is the last one
+	// checked, so an empty output file and an invalid `created` are still the
+	// errors reported. A rejected record changes nothing at all: a song without
+	// <aidata> still has none, an existing <aidata> is exactly as it was. Nothing
+	// else about a result is validated: a whitespace-only name, a name with any
+	// other character in it, an empty value and many entries are all accepted,
+	// and a successful add leaves *error alone.
+	void an_empty_result_name_is_rejected_with_its_error()
+	{
+		const QString project = writeProject("rejected_results.mmp", QString());
+		QVERIFY(!project.isEmpty());
+		Engine::getSong()->loadProject(project);
+		Song* song = Engine::getSong();
+
+		AiJobRecord bad = minimalRecord("j9");
+		bad.results.insert("", "an empty name");
+		QString error;
+		QVERIFY(!addAiJobRecord(song, bad, &error));
+		QCOMPARE(error, QString("job result name must not be empty"));
+		// nothing at all was changed: the project still has no <aidata>
+		QVERIFY(song->aiData().isNull());
+		QVERIFY(aiJobRecords(song).empty());
+
+		// after the output-file rule: a record breaking both reports the output
+		// file, and the empty name only shows once that one is fixed
+		bad = minimalRecord("j9");
+		bad.outputFiles = QStringList() << "a.wav" << "" << "c.wav";
+		bad.results.insert("", "an empty name");
+		QVERIFY(!addAiJobRecord(song, bad, &error));
+		QCOMPARE(error, QString("job output file 2 must not be empty"));
+		bad.outputFiles = QStringList() << "a.wav" << "c.wav";
+		QVERIFY(!addAiJobRecord(song, bad, &error));
+		QCOMPARE(error, QString("job result name must not be empty"));
+
+		// after the created rule, and after the id, id-character and kind rules
+		bad = minimalRecord("j9");
+		bad.created = "yesterday";
+		bad.results.insert("", "an empty name");
+		QVERIFY(!addAiJobRecord(song, bad, &error));
+		QCOMPARE(error, badCreatedError());
+		bad = minimalRecord("j 1");
+		bad.results.insert("", "an empty name");
+		QVERIFY(!addAiJobRecord(song, bad, &error));
+		QCOMPARE(error, QString("job id may only contain letters, digits, '.', '-' and '_'"));
+		bad = AiJobRecord();
+		bad.id = "j9";
+		bad.created = "2026-01-02T03:04:05Z";
+		bad.results.insert("", "an empty name");
+		QVERIFY(!addAiJobRecord(song, bad, &error));
+		QCOMPARE(error, QString("job kind must not be empty"));
+		QVERIFY(song->aiData().isNull());
+
+		// the same rule in a project that already holds records: the exact
+		// string, and nothing there changes
+		const QString withRecords = writeProject("rejected_results_with_records.mmp",
+			resultAiDataXml());
+		QVERIFY(!withRecords.isEmpty());
+		song->loadProject(withRecords);
+		const QDomElement before = song->aiData();
+		const QStringList idsBefore = storedIds(song->aiData());
+
+		const AiJobRecord emptyNamed = fourResultsRecord("j9");
+		AiJobRecord withEmptyName = emptyNamed;
+		withEmptyName.results.insert("", "an empty name");
+		QVERIFY(!addAiJobRecord(song, withEmptyName, &error));
+		QCOMPARE(error, QString("job result name must not be empty"));
+		QVERIFY(!findAiJobRecord(song, "j9").has_value());
+
+		QVERIFY(nodesEqual(before, song->aiData()));
+		QCOMPARE(storedIds(song->aiData()), idsBefore);
+		QCOMPARE(recordList(song).size(), 2);
+		QCOMPARE(resultElementCount(song->aiData()), 12);
+		for (const AiJobRecord& record : recordList(song))
+		{
+			for (auto it = record.results.constBegin(); it != record.results.constEnd();
+				++it)
+			{
+				QVERIFY(!it.key().isEmpty());
+			}
+		}
+
+		// accepted: a name of one space, a name of only whitespace, a name with
+		// any character in it, an empty value, and many entries
+		error = "untouched";
+		AiJobRecord accepted = minimalRecord("accepted");
+		accepted.results.insert(" ", "a single space as a name");
+		accepted.results.insert(QString(" ") + QChar(0x00a0), "whitespace only");
+		accepted.results.insert("key?", "a name with ? in it");
+		accepted.results.insert(QString("t") + QChar(0x00e9) + QString("st"), QString());
+		for (int i = 0; i < 50; ++i)
+		{
+			accepted.results.insert(QStringLiteral("n%1").arg(i, 2, 10, QLatin1Char('0')),
+				QString::number(i));
+		}
+		QVERIFY(addAiJobRecord(song, accepted, &error));
+		QCOMPARE(error, QString("untouched"));
+		const auto found = findAiJobRecord(song, "accepted");
+		QVERIFY(found.has_value());
+		QCOMPARE(found->results.size(), 54);
+		QCOMPARE(found->results, accepted.results);
+		QCOMPARE(found->results.value(" "), QString("a single space as a name"));
+		QCOMPARE(found->results.value("key?"), QString("a name with ? in it"));
+		// an empty value is stored, and reads back as the empty string
+		QCOMPARE(found->results.value(QString("t") + QChar(0x00e9) + QString("st")),
+			QString());
+		// every one of them written with both attributes, the empty value as
+		// value="" and never as a missing attribute
+		const QDomElement acceptedJob = jobElementById(song->aiData(), "accepted");
+		QVERIFY(!acceptedJob.isNull());
+		const QList<QDomElement> acceptedResults = resultElements(acceptedJob);
+		QCOMPARE(acceptedResults.size(), 54);
+		for (const QDomElement& result : acceptedResults)
+		{
+			QCOMPARE(result.attributes().count(), 2);
+			QVERIFY(result.hasAttribute("name"));
+			QVERIFY(result.hasAttribute("value"));
+			QVERIFY(!result.attribute("name").isEmpty());
+			QCOMPARE(result.childNodes().count(), 0);
+		}
+		QStringList expectedIds = idsBefore;
+		expectedIds << "accepted";
+		QCOMPARE(storedIds(song->aiData()), expectedIds);
+	}
+
 private:
 	// The <aidata> most tests load: two attributes of its own, an unknown
 	// <stems> child that itself holds a decoy <job>, three records - the first
@@ -1112,6 +1516,171 @@ private:
 		const QString text = QString::fromUtf8(file.readAll());
 		file.close();
 		return text;
+	}
+
+	// The <aidata> of the result tests: one record whose direct <result> children
+	// stand before, between and after its other children - among them one with no
+	// name attribute, one with an empty name, one with no "value" attribute, one
+	// with an explicitly empty value and two pairs sharing a name in the opposite
+	// order - a <result> nested in <params> and one in a decoy <job>, neither of
+	// which is a result, and one record with no <result> child at all.
+	static QString resultAiDataXml()
+	{
+		return "<aidata version=\"1\">"
+			"<job id=\"messy\" kind=\"key-detect\" created=\"2026-01-02T03:04:05Z\">"
+				"<result name=\"aaa-before\" value=\"first\"/>"
+				"<out file=\"notes/a.mid\"/>"
+				"<result name=\"mid\" value=\"between the outs\"/>"
+				"<result name=\"mode\" value=\"ionian\"/>"
+				"<params tempo=\"120\"><result name=\"nested\" value=\"not a result\"/></params>"
+				"<result value=\"no name at all\"/>"
+				"<result name=\"\" value=\"an empty name\"/>"
+				"<result name=\"key\"/>"
+				"<out file=\"notes/b.mid\"/>"
+				"<result name=\"key\" value=\"A minor\"/>"
+				"<result name=\"mode\"/>"
+				"<result name=\"empty value\" value=\"\"/>"
+				"<unknown tag=\"keep\"/>"
+				"<result name=\"zzz-after\" value=\"last\"/>"
+				"<job id=\"in_job\" kind=\"decoy\" created=\"2020-01-01T00:00:00Z\">"
+					"<result name=\"inside_a_decoy\" value=\"no\"/>"
+				"</job>"
+			"</job>"
+			"<job id=\"plain\" kind=\"stem-split\" created=\"2026-01-03T00:00:00Z\">"
+				"<out file=\"stems/bass.wav\"/>"
+			"</job>"
+			"</aidata>";
+	}
+
+	// What the messy record must read as: the last child of every repeated name,
+	// no entry for the nameless ones and none for the nested ones.
+	static QMap<QString, QString> messyResults()
+	{
+		QMap<QString, QString> results;
+		results.insert("aaa-before", "first");
+		results.insert("empty value", "");
+		results.insert("key", "A minor");
+		results.insert("mid", "between the outs");
+		results.insert("mode", "");
+		results.insert("zzz-after", "last");
+		return results;
+	}
+
+	// An empty map under a name - QMap<QString, QString>() written straight
+	// inside a QCOMPARE does not compile, its template comma is read as a macro
+	// argument separator.
+	static QMap<QString, QString> messyResultsEmpty()
+	{
+		return QMap<QString, QString>();
+	}
+
+	// A full record - two output files - plus four results inserted in a
+	// scrambled order; QMap orders them "Beta", "alpha", "bpm", "zeta".
+	static AiJobRecord fourResultsRecord(const QString& id)
+	{
+		AiJobRecord record = fullRecord(id);
+		record.results.insert("zeta", "9");
+		record.results.insert("bpm", "");
+		record.results.insert("alpha", "A minor");
+		record.results.insert("Beta", "one & two");
+		return record;
+	}
+
+	// Names and values that must come back exactly as given: a name of one
+	// single space, one with the characters XML needs to escape, one with a
+	// non-ASCII letter, and a value that is empty.
+	static AiJobRecord verbatimResultsRecord(const QString& id)
+	{
+		AiJobRecord record = minimalRecord(id);
+		record.results.insert(" ", "a single space as a name");
+		record.results.insert("a&b<c\"d", "x & y < z \" q");
+		record.results.insert("key", "A minor");
+		record.results.insert(verbatimNameWithAccent(), verbatimValueWithAccent());
+		return record;
+	}
+
+	static QStringList verbatimResultsNames()
+	{
+		return QStringList() << " " << "a&b<c\"d" << "key" << verbatimNameWithAccent();
+	}
+
+	static QStringList verbatimResultsValues()
+	{
+		return QStringList() << "a single space as a name" << "x & y < z \" q"
+			<< "A minor" << verbatimValueWithAccent();
+	}
+
+	// "t" + U+00E9 + "st" and "tr" + U+00E9 + "s", written with QChar so that the
+	// test means the same characters whatever the encoding of this file is.
+	static QString verbatimNameWithAccent()
+	{
+		return QString("t") + QChar(0x00e9) + QString("st");
+	}
+
+	static QString verbatimValueWithAccent()
+	{
+		return QString("tr") + QChar(0x00e9) + QString("s");
+	}
+
+	// The direct <result> children of `element`, in document order.
+	static QList<QDomElement> resultElements(const QDomElement& element)
+	{
+		QList<QDomElement> elements;
+		for (QDomElement result = element.firstChildElement("result"); !result.isNull();
+			result = result.nextSiblingElement("result"))
+		{
+			elements << result;
+		}
+		return elements;
+	}
+
+	// Every <result> element below `element`, however deep - the direct children
+	// plus the ones this package never reads.
+	static int resultElementCount(const QDomElement& element)
+	{
+		int count = 0;
+		for (QDomElement child = element.firstChildElement(); !child.isNull();
+			child = child.nextSiblingElement())
+		{
+			if (child.tagName() == QLatin1String("result"))
+			{
+				++count;
+			}
+			count += resultElementCount(child);
+		}
+		return count;
+	}
+
+	// The tag names of the element children of `element`, in document order.
+	static QStringList childTags(const QDomElement& element)
+	{
+		QStringList tags;
+		for (QDomElement child = element.firstChildElement(); !child.isNull();
+			child = child.nextSiblingElement())
+		{
+			tags << child.tagName();
+		}
+		return tags;
+	}
+
+	// Asserts that `job` holds exactly these <result> children, in this order,
+	// each carrying nothing but a "name" and a "value" attribute - a "value" that
+	// is written even when it is empty - and no children of its own.
+	static void assertWrittenResults(const QDomElement& job, const QStringList& names,
+		const QStringList& values)
+	{
+		QCOMPARE(names.size(), values.size());
+		const QList<QDomElement> elements = resultElements(job);
+		QCOMPARE(elements.size(), names.size());
+		for (int i = 0; i < elements.size(); ++i)
+		{
+			const QDomElement& result = elements.at(i);
+			QCOMPARE(result.attributes().count(), 2);
+			QCOMPARE(result.attribute("name"), names.at(i));
+			QVERIFY(result.hasAttribute("value"));
+			QCOMPARE(result.attribute("value"), values.at(i));
+			QCOMPARE(result.childNodes().count(), 0);
+		}
 	}
 
 	QTemporaryDir m_dir;
