@@ -26,11 +26,14 @@
 
 #include "StemSplitJob.h"
 
+#include <QDateTime>
 #include <QDir>
+#include <QFileInfo>
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QPointer>
 
+#include "AiJobRecords.h"
 #include "AiSidecarClient.h"
 #include "Engine.h"
 #include "Song.h"
@@ -59,6 +62,42 @@ int percentOf(double progress)
 		return 0;
 	}
 	return static_cast<int>(progress * 100.0);
+}
+
+// The record of a split that finished: which job ran (the id the submit answered,
+// which every request and message of that job also names), over which file, and
+// which stem files it produced, in the order the bundle listed them - stem name
+// order, not path order. "created" is the moment of the record in UTC: the local
+// clock would read differently on every machine. No key of a real done snapshot
+// names a model or a model version, so none is read for it, and a split records no
+// answer beyond the files themselves. This only builds the record; storing it in the
+// open song is the caller's, and a record the records refuse - a job id with a
+// character they do not allow - is only reported there: the stems are already in the
+// song and stay there, and the job ends as finished.
+AiJobRecord splitJobRecord(const QString& jobId, const QJsonObject& status,
+	const QString& audioFile, const StemBundle& bundle)
+{
+	AiJobRecord record;
+	record.id = jobId;
+	record.kind = QStringLiteral("stem-split");
+	// Only a value that is a string names a backend; a missing or foreign one
+	// records nothing.
+	const QJsonValue backendValue = status.value("backend");
+	if (backendValue.isString())
+	{
+		record.backend = backendValue.toString();
+	}
+	record.created = QDateTime::currentDateTimeUtc()
+		.toString(QStringLiteral("yyyy-MM-ddTHH:mm:ssZ"));
+	// The path the constructor got, made absolute: QFileInfo resolves "." and
+	// ".." itself, so one call gives the clean path.
+	record.sourceFile = QFileInfo(audioFile).absoluteFilePath();
+	for (const StemBundleEntry& stem : bundle.stems)
+	{
+		// already absolute, already in name order - not re-sorted
+		record.outputFiles << stem.filePath;
+	}
+	return record;
 }
 
 } // namespace
@@ -235,6 +274,18 @@ void StemSplitJob::poll()
 		}
 		const int added = addStemTracks(*bundle, Engine::getSong());
 		m_stems = bundle->stems;
+		// The record of this job goes into the open song before finished() is
+		// emitted, so a slot of that signal already finds it there. Only the song
+		// is touched: nothing here writes a file, and nothing of it reaches the
+		// project file before the user's next save. A record the records refuse is
+		// only reported - the stems stay in the song and the job ends as finished.
+		const AiJobRecord record = splitJobRecord(m_jobId, status, m_audioFile, *bundle);
+		QString recordError;
+		if (!addAiJobRecord(Engine::getSong(), record, &recordError))
+		{
+			qWarning("could not store the job record of stem split %s: %s",
+				m_jobId.toUtf8().constData(), recordError.toUtf8().constData());
+		}
 		succeedWith(added);
 		return;
 	}

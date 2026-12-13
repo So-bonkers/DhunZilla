@@ -30,12 +30,15 @@
 #include <QCoreApplication>
 #include <QDeadlineTimer>
 #include <QByteArray>
+#include <QDateTime>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QFileInfo>
 #include <QHostAddress>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QPair>
 #include <QQueue>
 #include <QScopeGuard>
 #include <QStringList>
@@ -44,6 +47,7 @@
 #include <QTemporaryDir>
 #include <QTimer>
 
+#include "AiJobRecords.h"
 #include "Engine.h"
 #include "Mixer.h"
 #include "PathUtil.h"
@@ -1343,6 +1347,326 @@ private slots:
 		QCOMPARE(failedSpy.count(), 0);
 		QCOMPARE(static_cast<int>(song->tracks().size()), tracksBefore);
 		QCOMPARE(static_cast<int>(Engine::mixer()->numChannels()), channelsBefore);
+	}
+
+	// A split that finished leaves one record of itself in the open song, and it
+	// is there before finished() is emitted: the job id the submit answered - never
+	// the done snapshot's "job_id" -, kind "stem-split", the snapshot's backend
+	// (empty when it has none or when it is not a string), the split source as the
+	// clean absolute path, and the stems' absolute paths in stem NAME order - where
+	// sorting by path would put them the other way round. "created" is the moment of
+	// the split in UTC. The record survives saveProjectFile() and loadProject()
+	// unchanged, and nothing of the job wrote a file on the way. Two splits of one
+	// job id leave one record; jobs that never got that far - cancelled, failed,
+	// timed out, an unreadable or relative stems_file, a bundle with no stems - leave
+	// nothing, not even an <aidata> element; and a job id the records refuse is only
+	// reported, the split ending finished(2) with its tracks and no record.
+	void a_successful_split_stores_one_job_record()
+	{
+		using namespace lmms;
+		using namespace lmms::ai;
+
+		QTemporaryDir dir;
+		QVERIFY(dir.isValid());
+
+		// The source reaches the job as a relative path with a "." and a ".." in
+		// it, so the record has to show the cleaned absolute path. The working
+		// directory is the temporary dir and goes back whatever this slot does.
+		const QString workingDirectoryBefore = QDir::currentPath();
+		QVERIFY(QDir::setCurrent(dir.path()));
+		const auto workingDirectoryGuard = qScopeGuard(
+			[workingDirectoryBefore]() { QDir::setCurrent(workingDirectoryBefore); });
+
+		const QString audioFile = "./sub dir/../song.wav";
+		const QString songFile = dir.path() + "/song.wav";
+		const QString bundleFile = dir.path() + "/stems.json";
+		const QString oneStemBundleFile = dir.path() + "/one_stem.json";
+		const QString noStemsBundleFile = dir.path() + "/no_stems.json";
+		QVERIFY(QDir().mkpath(dir.path() + "/sub dir"));
+		QVERIFY(writeWav(songFile, 8820));
+		// The file names disagree with the stem names on purpose: name order is
+		// bass before drums, path order would be a_drums.wav first.
+		QVERIFY(writeWav(dir.path() + "/z_bass.wav", 4410));
+		QVERIFY(writeWav(dir.path() + "/a_drums.wav", 4410));
+		QVERIFY(writeFile(bundleFile,
+			"{\"schema\": 1, \"sample_rate\": 44100, \"channels\": 1,"
+			" \"frames\": 4410, \"stems\": ["
+			"{\"name\": \"drums\", \"file\": \"a_drums.wav\", \"frames\": 4410},"
+			" {\"name\": \"bass\", \"file\": \"z_bass.wav\", \"frames\": 4410}]}"));
+		QVERIFY(writeFile(oneStemBundleFile,
+			"{\"schema\": 1, \"sample_rate\": 44100, \"channels\": 1,"
+			" \"frames\": 4410, \"stems\": ["
+			"{\"name\": \"bass\", \"file\": \"z_bass.wav\", \"frames\": 4410}]}"));
+		QVERIFY(writeFile(noStemsBundleFile,
+			"{\"schema\": 1, \"sample_rate\": 44100, \"channels\": 1,"
+			" \"frames\": 4410, \"stems\": []}"));
+
+		// What the song holds before any job of this slot ran: an earlier slot
+		// already stored a record of its own, and its id stays where it was.
+		Song* song = Engine::getSong();
+		const auto storedIds = [song]()
+			{
+				QStringList ids;
+				for (const AiJobRecord& record : aiJobRecords(song))
+				{
+					ids << record.id;
+				}
+				return ids;
+			};
+		const QStringList idsBefore = storedIds();
+		const int tracksBefore = static_cast<int>(song->tracks().size());
+		const QStringList filesOnDiskBefore = QDir(dir.path())
+			.entryList(QDir::Files, QDir::Name);
+		QVERIFY(!filesOnDiskBefore.contains("split.mmp"));
+
+		// How one of the splits below ended.
+		struct Outcome
+		{
+			int finishedCount = 0;
+			int tracksAdded = 0;
+			int failedCount = 0;
+			QString failure;
+		};
+		// Runs one split against a sidecar that answers exactly this submit and
+		// this snapshot; a jobTimeout of -1 keeps the default of 300000 ms.
+		auto runSplit = [](const QString& submittedJobId, const QByteArray& snapshot,
+			const QString& source, int jobTimeoutMs = -1)
+			{
+				FakeSidecar fake;
+				fake.enqueue({202, "{\"job_id\":\"" + submittedJobId.toUtf8() + "\"}",
+					true, 0});
+				fake.enqueue({200, snapshot, true, 0});
+
+				StemSplitJob job(fake.port(), source);
+				job.setPollInterval(5);
+				if (jobTimeoutMs >= 0)
+				{
+					job.setJobTimeout(jobTimeoutMs);
+				}
+				QSignalSpy finishedSpy(&job, &StemSplitJob::finished);
+				QSignalSpy failedSpy(&job, &StemSplitJob::failed);
+				job.start();
+				pumpUntil([&job]() { return !job.running(); }, 8000);
+				return Outcome{finishedSpy.count(),
+					finishedSpy.isEmpty() ? 0 : finishedSpy.at(0).at(0).toInt(),
+					failedSpy.count(),
+					failedSpy.isEmpty() ? QString() : failedSpy.at(0).at(0).toString()};
+			};
+
+		// The submit answers an id the done snapshot does not name (its own
+		// "job_id" is "j7"), so an implementation that took the snapshot's would
+		// store a record of a different id - and not the one this slot looks for.
+		{
+			FakeSidecar fake;
+			QVERIFY(fake.ok());
+			fake.enqueue({202, "{\"job_id\":\"jrec-1\"}", true, 0});
+			fake.enqueue({200, doneSnapshot(bundleFile), true, 0});
+
+			StemSplitJob job(fake.port(), audioFile);
+			job.setPollInterval(5);
+			QSignalSpy finishedSpy(&job, &StemSplitJob::finished);
+			QSignalSpy failedSpy(&job, &StemSplitJob::failed);
+
+			// What the song holds at the very moment finished() is emitted: the
+			// record has to be in there already, next to the stem tracks.
+			int recordsAtFinished = -1;
+			int tracksAtFinished = -1;
+			connect(&job, &StemSplitJob::finished, &job,
+				[song, &recordsAtFinished, &tracksAtFinished](int)
+				{
+					recordsAtFinished = static_cast<int>(aiJobRecords(song).size());
+					tracksAtFinished = static_cast<int>(song->tracks().size());
+				});
+
+			job.start();
+			QVERIFY2(pumpUntil([&job]() { return !job.running(); }, 8000),
+				"the done snapshot never ended the job");
+
+			QCOMPARE(failedSpy.count(), 0);
+			QCOMPARE(finishedSpy.count(), 1);
+			QCOMPARE(finishedSpy.at(0).at(0).toInt(), 2);
+			QCOMPARE(recordsAtFinished, static_cast<int>(idsBefore.size()) + 1);
+			QCOMPARE(tracksAtFinished, tracksBefore + 2);
+			QCOMPARE(fake.requestCount(), 2);
+			QVERIFY2(fake.request(1).startsWith("GET /jobs/jrec-1 HTTP/1.1\r\n"),
+				fake.request(1).constData());
+			// Nothing of the job went to disk: the temporary dir holds exactly the
+			// fixture files it held before, and no project file.
+			QCOMPARE(QDir(dir.path()).entryList(QDir::Files, QDir::Name),
+				filesOnDiskBefore);
+		}
+
+		// Every field of the record that is stored.
+		const auto stored = findAiJobRecord(song, "jrec-1");
+		QVERIFY2(stored.has_value(), "the finished split stored no job record");
+		QCOMPARE(stored->id, QString("jrec-1"));
+		QCOMPARE(stored->kind, QString("stem-split"));
+		QCOMPARE(stored->backend, QString("mocksep"));
+		QCOMPARE(stored->modelVersion, QString());
+		QCOMPARE(static_cast<int>(stored->results.count()), 0);
+		// The relative source of the job shows up as the clean absolute path - no
+		// ".", no "..", and the file the slot wrote.
+		QCOMPARE(stored->sourceFile, QDir::currentPath() + "/song.wav");
+		QVERIFY(QFileInfo(stored->sourceFile).isAbsolute());
+		QCOMPARE(stored->sourceFile, QDir::cleanPath(stored->sourceFile));
+		QCOMPARE(readFile(stored->sourceFile), readFile(songFile));
+		const QStringList stemFiles = QStringList()
+			<< dir.path() + "/z_bass.wav" << dir.path() + "/a_drums.wav";
+		QCOMPARE(stored->outputFiles, stemFiles);
+		QCOMPARE(static_cast<int>(stored->created.size()), 20);
+		// Qt::ISODate reads the trailing "Z" as UTC, so a record written from the
+		// local clock on a machine that is not in UTC is hours off here.
+		const QDateTime created = QDateTime::fromString(stored->created, Qt::ISODate);
+		QVERIFY2(created.isValid(), qPrintable(stored->created));
+		const qint64 utcDrift = qAbs(created.secsTo(QDateTime::currentDateTimeUtc()));
+		QVERIFY2(utcDrift <= 5, qPrintable(QStringLiteral("created \"%1\" is %2 s "
+			"off the current UTC time").arg(stored->created).arg(utcDrift)));
+		qDebug().noquote() << QStringLiteral("created \"%1\" read back with "
+			"Qt::ISODate is %2 s off QDateTime::currentDateTimeUtc(), which is %3 "
+			"right now").arg(stored->created).arg(utcDrift)
+			.arg(QDateTime::currentDateTimeUtc().toString("yyyy-MM-ddTHH:mm:ssZ"));
+		qDebug().noquote() << QStringLiteral("the finished split stored id=%1 kind=%2 "
+			"backend=%3 model=%4 created=%5 source=%6 outputs=%7")
+			.arg(stored->id, stored->kind, stored->backend,
+				stored->modelVersion.isEmpty() ? QStringLiteral("(none)")
+					: stored->modelVersion,
+				stored->created, stored->sourceFile, stored->outputFiles.join(", "));
+
+		// It survives a save and a reload with every field unchanged; this slot's
+		// saveProjectFile is the only thing that wrote a file.
+		const QString projectFile = dir.path() + "/split.mmp";
+		QVERIFY(song->saveProjectFile(projectFile));
+		song->loadProject(projectFile);
+		const auto reloaded = findAiJobRecord(song, "jrec-1");
+		QVERIFY2(reloaded.has_value(), "the job record did not survive save and load");
+		QCOMPARE(reloaded->id, stored->id);
+		QCOMPARE(reloaded->kind, stored->kind);
+		QCOMPARE(reloaded->backend, stored->backend);
+		QCOMPARE(reloaded->modelVersion, stored->modelVersion);
+		QCOMPARE(reloaded->created, stored->created);
+		QCOMPARE(reloaded->sourceFile, stored->sourceFile);
+		QCOMPARE(reloaded->outputFiles, stored->outputFiles);
+		QCOMPARE(static_cast<int>(reloaded->results.count()), 0);
+
+		// The smallest bundle that gets that far has one stem, and its record has
+		// exactly one output file; run twice under one job id, it leaves one record.
+		const int recordsBeforeRepeats = static_cast<int>(aiJobRecords(song).size());
+		Outcome outcome = runSplit("jrec-2", doneSnapshot(oneStemBundleFile),
+			"song.wav");
+		QCOMPARE(outcome.finishedCount, 1);
+		QCOMPARE(outcome.tracksAdded, 1);
+		QCOMPARE(outcome.failedCount, 0);
+		outcome = runSplit("jrec-2", doneSnapshot(oneStemBundleFile), "song.wav");
+		QCOMPARE(outcome.finishedCount, 1);
+		QCOMPARE(outcome.failedCount, 0);
+		const auto repeated = findAiJobRecord(song, "jrec-2");
+		QVERIFY(repeated.has_value());
+		QCOMPARE(repeated->outputFiles,
+			QStringList() << dir.path() + "/z_bass.wav");
+		QCOMPARE(static_cast<int>(aiJobRecords(song).size()),
+			recordsBeforeRepeats + 1);
+
+		// A snapshot with no "backend" key, and one whose "backend" is not a
+		// string: the record is stored all the same, with an empty backend.
+		const QByteArray noBackendSnapshot = QByteArray("{\"job_id\":\"jrec-3\","
+			"\"task\":\"separate\",\"state\":\"done\",\"progress\":1.0,\"result\":"
+			"{\"stems_file\":\"") + bundleFile.toUtf8() + "\"}}";
+		const QByteArray nonStringBackendSnapshot = QByteArray("{\"job_id\":"
+			"\"jrec-4\",\"backend\":7,\"state\":\"done\",\"result\":{\"stems_file\":\"")
+			+ bundleFile.toUtf8() + "\"}}";
+		const QList<QPair<QString, QByteArray>> backendLessRuns = {
+			{"jrec-3", noBackendSnapshot},
+			{"jrec-4", nonStringBackendSnapshot},
+		};
+		for (const QPair<QString, QByteArray>& run : backendLessRuns)
+		{
+			outcome = runSplit(run.first, run.second, "song.wav");
+			QCOMPARE(outcome.finishedCount, 1);
+			QCOMPARE(outcome.failedCount, 0);
+
+			const auto withoutBackend = findAiJobRecord(song, run.first);
+			QVERIFY2(withoutBackend.has_value(), qPrintable(run.first));
+			QCOMPARE(withoutBackend->backend, QString());
+			QCOMPARE(withoutBackend->kind, QString("stem-split"));
+			QCOMPARE(withoutBackend->modelVersion, QString());
+			QCOMPARE(withoutBackend->outputFiles, stemFiles);
+		}
+
+		// Every record this slot added stands after everything the song already
+		// held, in the order they were added.
+		QStringList expectedIds = idsBefore;
+		expectedIds << QStringLiteral("jrec-1") << QStringLiteral("jrec-2")
+			<< QStringLiteral("jrec-3") << QStringLiteral("jrec-4");
+		QCOMPARE(storedIds(), expectedIds);
+
+		// A job that does not get that far stores nothing at all - a cancelled or
+		// failed snapshot, the job's own timeout, an unreadable or a relative
+		// stems_file, a bundle whose stem list is empty - and adds no track.
+		const int tracksBeforeFailures = static_cast<int>(song->tracks().size());
+		struct NoRecordCase
+		{
+			QString id;
+			QByteArray snapshot;
+			int jobTimeoutMs;
+			QString failure;
+		};
+		const QList<NoRecordCase> noRecordCases = {
+			{"jrec-5", "{\"job_id\":\"jrec-5\",\"state\":\"cancelled\"}", -1,
+				"job jrec-5 cancelled"},
+			{"jrec-6", "{\"job_id\":\"jrec-6\",\"state\":\"failed\",\"error\":"
+				"{\"code\":\"model\",\"message\":\"model not downloaded\","
+				"\"retryable\":false}}", -1,
+				"job jrec-6 failed: model not downloaded"},
+			{"jrec-7", QByteArray(), 0, "sidecar job timed out after 0 ms"},
+			{"jrec-8", doneSnapshot("/no/such/dir/stems.json"), -1,
+				"cannot read /no/such/dir/stems.json"},
+			{"jrec-9", doneSnapshot("stems.json"), -1,
+				"stems_file must be an absolute path: stems.json"},
+			{"jrec-10", doneSnapshot(noStemsBundleFile), -1, "no stems"},
+		};
+		for (const NoRecordCase& testCase : noRecordCases)
+		{
+			outcome = runSplit(testCase.id, testCase.snapshot, "song.wav",
+				testCase.jobTimeoutMs);
+			QCOMPARE(outcome.finishedCount, 0);
+			QCOMPARE(outcome.failedCount, 1);
+			QCOMPARE(outcome.failure, testCase.failure);
+			QVERIFY2(!findAiJobRecord(song, testCase.id).has_value(),
+				qPrintable(QStringLiteral("%1 stored a record").arg(testCase.id)));
+		}
+		QCOMPARE(storedIds(), expectedIds);
+		QCOMPARE(static_cast<int>(song->tracks().size()), tracksBeforeFailures);
+
+		// A job id the records refuse - the sidecar answers what it likes - is only
+		// reported: the split still ends finished(2) with its two tracks in the
+		// song, stores no record and does not fail.
+		outcome = runSplit("jrec/3", doneSnapshot(bundleFile), "song.wav");
+		QCOMPARE(outcome.finishedCount, 1);
+		QCOMPARE(outcome.tracksAdded, 2);
+		QCOMPARE(outcome.failedCount, 0);
+		QCOMPARE(static_cast<int>(song->tracks().size()), tracksBeforeFailures + 2);
+		QVERIFY(!findAiJobRecord(song, "jrec/3").has_value());
+		QCOMPARE(storedIds(), expectedIds);
+
+		// A project that only ever saw jobs that ended without a record still holds
+		// no <aidata> element at all.
+		song->clearProject();
+		const QString freshFile = dir.path() + "/fresh.mmp";
+		QVERIFY(song->saveProjectFile(freshFile));
+		song->loadProject(freshFile);
+		QVERIFY2(song->aiData().isNull(), "the fresh project has an <aidata> element");
+		const int freshTracks = static_cast<int>(song->tracks().size());
+		for (const NoRecordCase& testCase : noRecordCases)
+		{
+			outcome = runSplit(testCase.id + "-fresh", testCase.snapshot, "song.wav",
+				testCase.jobTimeoutMs);
+			QCOMPARE(outcome.finishedCount, 0);
+			QCOMPARE(outcome.failedCount, 1);
+		}
+		QCOMPARE(static_cast<int>(song->tracks().size()), freshTracks);
+		QVERIFY2(song->aiData().isNull(), "a job that stores nothing created an "
+			"<aidata> element");
+		QCOMPARE(static_cast<int>(aiJobRecords(song).size()), 0);
 	}
 };
 

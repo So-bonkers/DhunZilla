@@ -65,6 +65,14 @@ namespace ai {
 	inside the sidecar client, which keeps processing events while a request
 	is out; the job itself just arms timers. Nothing here opens, reads or
 	writes `audioFile`, and everything already in the song stays as it was.
+
+	A split that finished stores one <job> record of itself in the open song
+	before finished() is emitted: kind "stem-split", the job id the submit
+	answered, the done snapshot's backend, the file that was split and the stem
+	files that were added. A job that ends with failed() stores nothing at all,
+	and a record the project refuses is only reported with a warning - the
+	stems and the finished() signal are unaffected. None of it is written to
+	disk here: the record reaches the project file with the user's next save.
 */
 class LMMS_EXPORT StemSplitJob : public QObject
 {
