@@ -8,7 +8,7 @@
  * This file is part of LMMS - https://lmms.io
  *
  * This program is free software; you can redistribute it and/or
- * modify it under the terms of the GNU General
+ * modify it under the terms of the GNU
  * License as published by the Free Software Foundation; either
  * version 2 of the License, or (at your option) any later version.
  *
@@ -26,14 +26,10 @@
 
 #include "StemSplitProgressWindow.h"
 
-#include <limits>
-
 #include <QAction>
-#include <QCloseEvent>
 #include <QLabel>
 #include <QMenu>
 #include <QPushButton>
-#include <QVBoxLayout>
 
 #include "PathUtil.h"
 #include "SampleClip.h"
@@ -46,8 +42,6 @@ namespace lmms::gui
 namespace
 {
 
-constexpr auto sidecarPortVariable = "LMMS_AI_SIDECAR_PORT";
-
 //! Job timeout of a split started from a clip, in milliseconds - one hour.
 //! Measured on 2026-11-30: Demucs on the CPU needs more than 466 s for a
 //! 180 s song, already past the job's 300000 ms default. The sidecar gives
@@ -56,84 +50,27 @@ constexpr auto sidecarPortVariable = "LMMS_AI_SIDECAR_PORT";
 //! not.
 constexpr int splitStemsJobTimeoutMs = 3600000;
 
-//! The port of the sidecar to ask, looked up in the environment on every call
-//! and never kept: a bare number in 1..65535, blanks around it ignored. False
-//! means that there is no usable port at all - unset, empty, blanks, letters,
-//! `0`, a negative number or one above 65535.
-bool sidecarPortFromEnvironment(int* portOut)
-{
-	const QString value = qEnvironmentVariable(sidecarPortVariable).trimmed();
-	if (value.isEmpty())
-	{
-		return false;
-	}
-
-	bool parsed = false;
-	const int port = value.toInt(&parsed);
-	if (!parsed || port < 1 || port > 65535)
-	{
-		return false;
-	}
-
-	*portOut = port;
-	return true;
-}
-
 } // namespace
 
 
 StemSplitProgressWindow::StemSplitProgressWindow(ai::StemSplitJob* job, QWidget* parent)
-	: QWidget(parent),
-	m_job(job)
+	: SidecarProgressWindow(tr("Split stems"), parent)
 {
-	setWindowTitle(tr("Split stems"));
-	// Its own window, kept next to its parent - and nothing modal: the user
-	// goes on working while the sidecar runs.
-	setWindowFlags(Qt::Window);
+	// A split has no steps to name and nothing to start by hand - it is under
+	// way before this window is on screen - so this window shows neither the
+	// step line nor the Start button the base gives every job window. Both are
+	// destroyed here, and their members are cleared with them, so that nothing
+	// of them is left in the window or in its layout: what the user sees are the
+	// percent line, the error line and the one Cancel button. QLabel and
+	// QPushButton are included above for exactly this - deleting them has to
+	// know what it deletes, or the layout keeps a box that no longer holds a
+	// widget at all.
+	delete m_stepLabel;
+	m_stepLabel = nullptr;
+	delete m_startButton;
+	m_startButton = nullptr;
 
-	auto layout = new QVBoxLayout(this);
-	layout->setContentsMargins(8, 8, 8, 8);
-
-	m_percentLabel = new QLabel(QStringLiteral("0%"), this);
-	m_errorLabel = new QLabel(this);
-	m_cancelButton = new QPushButton(tr("Cancel"), this);
-	// Both lines are shown right away, the empty one too, so the layout does
-	// not jump when something fails, and neither text is ever read as markup.
-	m_percentLabel->setTextFormat(Qt::PlainText);
-	m_errorLabel->setTextFormat(Qt::PlainText);
-
-	layout->addWidget(m_percentLabel);
-	layout->addWidget(m_errorLabel);
-	layout->addWidget(m_cancelButton);
-
-	connect(m_cancelButton, &QPushButton::clicked, this, &StemSplitProgressWindow::cancel);
-
-	if (m_job)
-	{
-		// The window owns the job from here on.
-		m_job->setParent(this);
-		connect(m_job, &ai::StemSplitJob::progress, this, &StemSplitProgressWindow::updatePercent);
-		connect(m_job, &ai::StemSplitJob::failed, this, &StemSplitProgressWindow::showFailure);
-		connect(m_job, &ai::StemSplitJob::finished, this, &StemSplitProgressWindow::jobFinished);
-	}
-}
-
-
-QString StemSplitProgressWindow::percentText() const
-{
-	return m_percentLabel->text();
-}
-
-
-QString StemSplitProgressWindow::errorText() const
-{
-	return m_errorLabel->text();
-}
-
-
-bool StemSplitProgressWindow::hasJob() const
-{
-	return m_job != nullptr;
+	adoptJob(job);
 }
 
 
@@ -157,7 +94,9 @@ void StemSplitProgressWindow::addSplitStemsAction(QMenu* menu, SampleClip* clip,
 
 	// The item is there even when it cannot be used, so that the user sees it
 	// exists, and until it is triggered nothing at all happens: no job, no
-	// window, no request.
+	// window, no request. Every trigger starts a split of its own - unlike the
+	// base's one-window-per-item helper, which a second trigger would only
+	// bring back to the front.
 	QAction* action = menu->addAction(tr("Split stems"));
 	action->setEnabled(canSplitStems(clip));
 	QObject::connect(action, &QAction::triggered, menu,
@@ -180,7 +119,7 @@ StemSplitProgressWindow* StemSplitProgressWindow::startStemSplit(SampleClip* cli
 	const QString audioFile = PathUtil::toAbsolute(clip->sampleFile());
 
 	int port = 0;
-	ai::StemSplitJob* job = sidecarPortFromEnvironment(&port)
+	ai::StemSplitJob* job = aiSidecarPort(&port)
 		? new ai::StemSplitJob(port, audioFile)
 		: nullptr;
 
@@ -209,27 +148,11 @@ StemSplitProgressWindow* StemSplitProgressWindow::startStemSplit(SampleClip* cli
 }
 
 
-void StemSplitProgressWindow::updatePercent(int percent)
-{
-	// The one line is updated in place, so no old percent stays on screen, and
-	// what is shown here is exactly what percentText() answers.
-	m_percentLabel->setText(QStringLiteral("%1%").arg(percent));
-}
-
-
-void StemSplitProgressWindow::showFailure(const QString& error)
-{
-	// The job's own message, unchanged; the window stays open and visible so
-	// that the user can read it.
-	m_errorLabel->setText(error);
-}
-
-
 void StemSplitProgressWindow::jobFinished(int tracks)
 {
-	// The stems are in the song by now; this window is through with the job.
-	letGoOfJob();
-	hide();
+	// The stems are in the song by now; the base is what ends this window's
+	// work with the job and takes the window off screen again.
+	SidecarProgressWindow::jobFinished(tracks);
 
 	// Only a split that actually brought tracks mutes anything, and only the
 	// clip this window was started for - a window built by hand knows no clip,
@@ -241,42 +164,6 @@ void StemSplitProgressWindow::jobFinished(int tracks)
 	{
 		m_splitClip->setMuted(true);
 	}
-}
-
-
-void StemSplitProgressWindow::cancel()
-{
-	letGoOfJob();
-	hide();
-}
-
-
-void StemSplitProgressWindow::closeEvent(QCloseEvent* event)
-{
-	letGoOfJob();
-	hide();
-	event->accept();
-}
-
-
-void StemSplitProgressWindow::letGoOfJob()
-{
-	if (!m_job)
-	{
-		// No port, a job that is over, or a second call: nothing to let go of,
-		// and this window must not touch a job it already gave up.
-		return;
-	}
-
-	// Nothing the job reports later - however it arrives - can reach this
-	// window any more...
-	m_job->disconnect(this);
-	// ...no further status request is armed...
-	m_job->setPollInterval(std::numeric_limits<int>::max());
-	// ...and the job goes away through the event loop only: a request may still
-	// be out inside the sidecar client, which is also where a cancel lands.
-	m_job->deleteLater();
-	m_job = nullptr;
 }
 
 

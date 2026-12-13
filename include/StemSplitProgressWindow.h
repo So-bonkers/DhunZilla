@@ -8,7 +8,7 @@
  * This file is part of LMMS - https://lmms.io
  *
  * This program is free software; you can redistribute it and/or
- * modify it under the terms of the GNU General
+ * modify it under the terms of the GNU
  * License as published by the Free Software Foundation; either
  * version 2 of the License, or (at your option) any later version.
  *
@@ -28,17 +28,14 @@
 #define LMMS_STEM_SPLIT_PROGRESS_WINDOW_H
 
 #include <QPointer>
-#include <QString>
-#include <QWidget>
 
+#include "SidecarProgressWindow.h"
 #include "lmms_export.h"
 
-// Forward declarations of the Qt classes on purpose outside namespace lmms:
-// inside it they would shadow the real ones in every translation unit that
-// includes this header.
-class QLabel;
+// Forward declaration of the Qt class on purpose outside namespace lmms: inside
+// it it would shadow the real one in every translation unit that includes this
+// header.
 class QMenu;
-class QPushButton;
 
 namespace lmms
 {
@@ -66,11 +63,12 @@ namespace gui
 	error line and a Cancel button - and stops listening as soon as the user
 	cancels, closes the window or the job is done.
 
-	The window is its own window and never modal, so the user keeps working
-	while the sidecar runs. It owns the job it was constructed with, and it
-	never destroys itself: after Cancel, after closing and after a finished
-	job it is hidden and still a child of its parent, and only the job goes
-	away - through deleteLater(), because a request may still be out.
+	Every window rule that is not stem splitting - its own non-modal window next
+	to its parent, its two lines, its one Cancel button, taking over the job and
+	the one way that job is let go of - is SidecarProgressWindow's and is not
+	copied here. This window has no step line and no Start button, so it
+	destroys those two widgets of the base again; what is left is exactly the
+	window this split has always shown.
 
 	`startStemSplit()` remembers the clip the split was started for, and once
 	the job has added its stem tracks the window mutes that one clip, so that
@@ -78,7 +76,7 @@ namespace gui
 	this way is ever muted - and only when tracks actually arrived. A clip the
 	user deleted meanwhile (or a deleted track) simply leaves nothing to mute.
 */
-class LMMS_EXPORT StemSplitProgressWindow : public QWidget
+class LMMS_EXPORT StemSplitProgressWindow : public SidecarProgressWindow
 {
 	Q_OBJECT
 
@@ -86,14 +84,6 @@ public:
 	//! Takes ownership of `job`, which becomes a child of the window. A null
 	//! `job` is legal: the window then only shows an error.
 	StemSplitProgressWindow( ai::StemSplitJob* job, QWidget* parent = nullptr );
-
-	//! The text of the one percent line - what the user sees, not a copy.
-	QString percentText() const;
-	//! The text of the error line, empty until something failed.
-	QString errorText() const;
-	//! True from a constructor call with a job until Cancel, closing the
-	//! window or a finished job; a failure never changes it.
-	bool hasJob() const;
 
 	//! Whether this clip has the audio a split needs: a sample file that is
 	//! not empty and carries audio.
@@ -106,28 +96,12 @@ public:
 	static StemSplitProgressWindow* startStemSplit( SampleClip* clip, QWidget* parent );
 
 public slots:
-	void updatePercent( int percent );
-	void showFailure( const QString& error );
 	//! The job is over and its stem tracks are in the song: the window lets go
 	//! of it, hides itself and mutes the clip the split was started for - but
 	//! only when `tracks` says at least one track arrived.
-	void jobFinished( int tracks );
-	void cancel();
-
-protected:
-	void closeEvent( QCloseEvent* event ) override;
+	void jobFinished( int tracks ) override;
 
 private:
-	//! Stops listening to the job, stops it from polling again and lets the
-	//! event loop destroy it - does nothing if there is no job any more.
-	void letGoOfJob();
-
-	QLabel* m_percentLabel;
-	QLabel* m_errorLabel;
-	QPushButton* m_cancelButton;
-
-	ai::StemSplitJob* m_job;
-
 	//! The clip this window was started for, set by `startStemSplit()` alone. A
 	//! QPointer because the user can delete that clip - or its whole track -
 	//! while the job is still running, and then there is simply nothing to
