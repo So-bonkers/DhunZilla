@@ -955,6 +955,369 @@ private slots:
 		}
 	}
 
+	// A conversation of three turns, the local provider: the system message and
+	// then every turn, in the order of the list, each one with its role and its
+	// content exactly as they were given.
+	void testMultiTurnLocalBody()
+	{
+		FakeCopilotServer server;
+		QVERIFY(server.ok());
+		server.enqueueAnswer(200, "{\"choices\":[{\"message\":{\"role\":\"assistant\","
+			"\"content\":\"3\"}}]}");
+
+		const std::vector<CopilotTurn> turns = {
+			CopilotTurn{"user", "a"},
+			CopilotTurn{"assistant", "b"},
+			CopilotTurn{"user", "c"}
+		};
+
+		CopilotClient client;
+		QSignalSpy finished(&client, &CopilotClient::finished);
+		QSignalSpy failed(&client, &CopilotClient::failed);
+
+		client.ask(localSettings(server), "SYS", turns);
+		QCOMPARE(client.isBusy(), true);
+		QCOMPARE(finished.count(), 0);
+		QCOMPARE(failed.count(), 0);
+
+		QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, 20000);
+		QCOMPARE(failed.count(), 0);
+		QCOMPARE(client.isBusy(), false);
+		QCOMPARE(finished.at(0).at(0).toString(), QString("3"));
+
+		const QByteArray request = server.request(0);
+		QCOMPARE(server.requestCount(), 1);
+		QCOMPARE(server.requestPath(0), QString("/v1/chat/completions"));
+		QCOMPARE(FakeCopilotServer::header(request, "content-type"),
+			QByteArray("application/json"));
+
+		// the exact bytes the fake server received, and the same bytes again
+		// read back out of them
+		const QByteArray received =
+			request.mid(request.indexOf("\r\n\r\n") + 4);
+		const QByteArray expected = "{\"max_tokens\":4096,\"messages\":[{"
+			"\"content\":\"SYS\",\"role\":\"system\"},"
+			"{\"content\":\"a\",\"role\":\"user\"},"
+			"{\"content\":\"b\",\"role\":\"assistant\"},"
+			"{\"content\":\"c\",\"role\":\"user\"}],\"model\":\"local\"}";
+		qInfo().noquote() << "local 3-turn body:" << received;
+		QCOMPARE(received, expected);
+		QCOMPARE(QJsonDocument(FakeCopilotServer::bodyOf(request))
+			.toJson(QJsonDocument::Compact), expected);
+
+		const QJsonObject body = FakeCopilotServer::bodyOf(request);
+		QCOMPARE(body.keys(), QStringList({"max_tokens", "messages", "model"}));
+		QCOMPARE(body["model"].toString(), QString("local"));
+		QCOMPARE(body["max_tokens"].toInt(), 4096);
+		const QJsonArray messages = body["messages"].toArray();
+		QCOMPARE(messages.size(), 4);
+		const QStringList roles = {"system", "user", "assistant", "user"};
+		const QStringList contents = {"SYS", "a", "b", "c"};
+		for (int i = 0; i < messages.size(); ++i)
+		{
+			const QJsonObject message = messages.at(i).toObject();
+			QCOMPARE(message.keys(), QStringList({"content", "role"}));
+			QCOMPARE(message["role"].toString(), roles.at(i));
+			QCOMPARE(message["content"].toString(), contents.at(i));
+		}
+	}
+
+	// The same conversation, the Claude provider: no system object inside
+	// `messages`, `system` beside them, and the WP-1066 headers.
+	void testMultiTurnClaudeBody()
+	{
+		FakeCopilotServer server;
+		QVERIFY(server.ok());
+		server.enqueueAnswer(200, "{\"content\":[{\"type\":\"text\",\"text\":\"3\"}],"
+			"\"stop_reason\":\"end_turn\"}");
+
+		const std::vector<CopilotTurn> turns = {
+			CopilotTurn{"user", "a"},
+			CopilotTurn{"assistant", "b"},
+			CopilotTurn{"user", "c"}
+		};
+
+		CopilotClient client;
+		QSignalSpy finished(&client, &CopilotClient::finished);
+		QSignalSpy failed(&client, &CopilotClient::failed);
+
+		client.ask(claudeSettings(server, "secret-claude-key"), "SYS", turns);
+		QCOMPARE(client.isBusy(), true);
+
+		QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, 20000);
+		QCOMPARE(failed.count(), 0);
+		QCOMPARE(finished.at(0).at(0).toString(), QString("3"));
+
+		const QByteArray request = server.request(0);
+		QCOMPARE(server.requestCount(), 1);
+		QCOMPARE(server.requestPath(0), QString("/v1/messages"));
+		QCOMPARE(FakeCopilotServer::header(request, "content-type"),
+			QByteArray("application/json"));
+		QCOMPARE(FakeCopilotServer::header(request, "x-api-key"),
+			QByteArray("secret-claude-key"));
+		QCOMPARE(FakeCopilotServer::header(request, "anthropic-version"),
+			QByteArray("2026-10-21"));
+		QCOMPARE(FakeCopilotServer::header(request, "authorization"),
+			QByteArray());
+
+		const QByteArray received =
+			request.mid(request.indexOf("\r\n\r\n") + 4);
+		const QByteArray expected = "{\"max_tokens\":16000,\"messages\":[{"
+			"\"content\":\"a\",\"role\":\"user\"},"
+			"{\"content\":\"b\",\"role\":\"assistant\"},"
+			"{\"content\":\"c\",\"role\":\"user\"}],"
+			"\"model\":\"claude-opus-5-5\",\"system\":\"SYS\"}";
+		qInfo().noquote() << "claude 3-turn body:" << received;
+		QCOMPARE(received, expected);
+		QVERIFY(!received.contains("secret-claude-key"));
+
+		const QJsonObject body = FakeCopilotServer::bodyOf(request);
+		QCOMPARE(body.keys(),
+			QStringList({"max_tokens", "messages", "model", "system"}));
+		QCOMPARE(body["system"].toString(), QString("SYS"));
+		const QJsonArray messages = body["messages"].toArray();
+		QCOMPARE(messages.size(), 3);
+		// never a system object inside the messages of the Claude provider
+		for (const QJsonValue& message : messages)
+		{
+			QVERIFY(message.toObject()["role"].toString() != QLatin1String("system"));
+		}
+	}
+
+	// The question overload is exactly a conversation of one user turn: the same
+	// bytes on the wire, both providers - and an empty question is still a
+	// question that is sent.
+	void testSingleTurnMatchesQuestion()
+	{
+		auto bodyBytes = [](const QByteArray& request) -> QByteArray
+		{
+			return request.mid(request.indexOf("\r\n\r\n") + 4);
+		};
+
+		struct Case
+		{
+			QByteArray expected;
+			CopilotSettings settings;
+		};
+		const QList<Case> cases = {
+			{"{\"max_tokens\":4096,\"messages\":[{\"content\":\"SYS\",\"role\":"
+				"\"system\"},{\"content\":\"QUES\",\"role\":\"user\"}],"
+				"\"model\":\"local\"}",
+				CopilotSettings{}},
+			{"{\"max_tokens\":16000,\"messages\":[{\"content\":\"QUES\",\"role\":"
+				"\"user\"}],\"model\":\"claude-opus-5-5\",\"system\":\"SYS\"}",
+				CopilotSettings::claude("a-key")},
+		};
+		// the provider and its body above are what is compared; the server below
+		// replaces the URL of each of them
+		for (const Case& testCase : cases)
+		{
+			FakeCopilotServer server;
+			QVERIFY(server.ok());
+			server.enqueueAnswer(200, testCase.settings.provider
+				== CopilotSettings::Provider::Claude
+				? QByteArray("{\"content\":[{\"type\":\"text\",\"text\":\"x\"}],"
+					"\"stop_reason\":\"end_turn\"}")
+				: QByteArray("{\"choices\":[{\"message\":{\"content\":\"x\"}}]}"));
+			server.enqueueAnswer(200, testCase.settings.provider
+				== CopilotSettings::Provider::Claude
+				? QByteArray("{\"content\":[{\"type\":\"text\",\"text\":\"y\"}],"
+					"\"stop_reason\":\"end_turn\"}")
+				: QByteArray("{\"choices\":[{\"message\":{\"content\":\"y\"}}]}"));
+
+			CopilotSettings settings = testCase.settings;
+			settings.url = server.url();
+
+			CopilotClient client;
+			QSignalSpy finished(&client, &CopilotClient::finished);
+			QSignalSpy failed(&client, &CopilotClient::failed);
+
+			client.ask(settings, "SYS", "QUES");
+			QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, 20000);
+			const QByteArray byQuestion = bodyBytes(server.request(0));
+
+			client.ask(settings, "SYS",
+				std::vector<CopilotTurn>{CopilotTurn{"user", "QUES"}});
+			QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 2, 20000);
+			const QByteArray byTurns = bodyBytes(server.request(1));
+
+			qInfo().noquote() << "question overload body:" << byQuestion;
+			qInfo().noquote() << "one-turn list body:   " << byTurns;
+			QCOMPARE(byTurns, byQuestion);
+			QCOMPARE(byQuestion, testCase.expected);
+			QCOMPARE(server.requestCount(), 2);
+			QCOMPARE(failed.count(), 0);
+		}
+
+		// an empty question is still a question, and it is still sent
+		FakeCopilotServer server;
+		QVERIFY(server.ok());
+		server.enqueueAnswer(200, "{\"choices\":[{\"message\":{\"content\":\"x\"}}]}");
+
+		CopilotClient client;
+		QSignalSpy finished(&client, &CopilotClient::finished);
+		QSignalSpy failed(&client, &CopilotClient::failed);
+		client.ask(localSettings(server), QString(), QString());
+
+		QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, 20000);
+		QCOMPARE(failed.count(), 0);
+		QCOMPARE(server.requestCount(), 1);
+		const QByteArray received = bodyBytes(server.request(0));
+		qInfo().noquote() << "empty question body:" << received;
+		QCOMPARE(received, QByteArray("{\"max_tokens\":4096,\"messages\":[{"
+			"\"content\":\"\",\"role\":\"user\"}],\"model\":\"local\"}"));
+	}
+
+	// A conversation that cannot be asked: refused after the three WP-1066
+	// checks, in their order, with nothing sent at all and the one error text
+	// from the event loop.
+	void testTurnRefusals()
+	{
+		struct Case
+		{
+			std::vector<CopilotTurn> turns;
+			QString message;
+		};
+		const QList<Case> cases = {
+			{{}, QString("no question")},
+			// a role is compared exactly, and the first wrong one names it
+			{{CopilotTurn{"user", "a"}, CopilotTurn{"tool", "x"},
+				CopilotTurn{"user", "c"}},
+				QString("invalid turn role: tool")},
+			// a wrong role at the end of an otherwise good conversation
+			{{CopilotTurn{"user", "a"}, CopilotTurn{"assistant", "b"},
+				CopilotTurn{"user", "c"}, CopilotTurn{"system", "no"}},
+				QString("invalid turn role: system")},
+			{{CopilotTurn{"User", "a"}, CopilotTurn{"assistant", "b"},
+				CopilotTurn{"user", "c"}},
+				QString("invalid turn role: User")},
+			{{CopilotTurn{"user", "a"}, CopilotTurn{"assistant ", "b"},
+				CopilotTurn{"user", "c"}},
+				QString("invalid turn role: assistant ")},
+			// an empty role is written out as it was given: trailing space and all
+			{{CopilotTurn{"", "a"}, CopilotTurn{"user", "c"}},
+				QString("invalid turn role: ")},
+			// rule 5 before rule 6: one turn whose role is wrong
+			{{CopilotTurn{"tool", "a"}}, QString("invalid turn role: tool")},
+			// rule 6: it has to start and end with a user turn
+			{{CopilotTurn{"assistant", "a"}},
+				QString("turns must start and end with a user turn")},
+			{{CopilotTurn{"assistant", "a"}, CopilotTurn{"user", "b"}},
+				QString("turns must start and end with a user turn")},
+			{{CopilotTurn{"user", "a"}, CopilotTurn{"assistant", "b"}},
+				QString("turns must start and end with a user turn")},
+		};
+
+		for (const Case& testCase : cases)
+		{
+			FakeCopilotServer server;
+			QVERIFY(server.ok());
+			// an answer that would only be given to a request that was sent
+			server.enqueueAnswer(200, "{\"choices\":[{\"message\":{\"content\":\""
+				"x\"}}]}");
+
+			CopilotClient client;
+			QSignalSpy finished(&client, &CopilotClient::finished);
+			QSignalSpy failed(&client, &CopilotClient::failed);
+
+			client.ask(localSettings(server), "SYS", testCase.turns);
+			// never emitted from inside ask()
+			QCOMPARE(failed.count(), 0);
+			QCOMPARE(finished.count(), 0);
+			QCOMPARE(client.isBusy(), true);
+
+			QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 1, 20000);
+			qInfo().noquote() << "refusal:" << failed.at(0).at(0).toString();
+			QCOMPARE(finished.count(), 0);
+			QCOMPARE(failed.at(0).at(0).toString(), testCase.message);
+			QCOMPARE(client.isBusy(), false);
+
+			// nothing at all went out, and nothing else comes either
+			QTest::qWait(300);
+			QCOMPARE(failed.count(), 1);
+			QCOMPARE(finished.count(), 0);
+			QCOMPARE(server.requestCount(), 0);
+		}
+
+		// WP-1066's three checks keep their order in front of these.
+		{
+			CopilotSettings settings;
+			settings.url = "ftp://127.0.0.1:8080";
+
+			CopilotClient client;
+			QSignalSpy failed(&client, &CopilotClient::failed);
+			client.ask(settings, "SYS", std::vector<CopilotTurn>{});
+			QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 1, 20000);
+			qInfo().noquote() << "refusal:" << failed.at(0).at(0).toString();
+			QCOMPARE(failed.at(0).at(0).toString(),
+				QString("invalid copilot URL: ftp://127.0.0.1:8080"));
+		}
+		{
+			CopilotSettings settings = CopilotSettings::claude("");
+			CopilotClient client;
+			QSignalSpy failed(&client, &CopilotClient::failed);
+			client.ask(settings, "SYS", std::vector<CopilotTurn>{
+				CopilotTurn{"tool", "a"}});
+			QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 1, 20000);
+			qInfo().noquote() << "refusal:" << failed.at(0).at(0).toString();
+			QCOMPARE(failed.at(0).at(0).toString(),
+				QString("no Claude API key set"));
+		}
+
+		// the key is out of the error text, and cancel() before the event loop
+		// got the refusal means no signal at all
+		{
+			CopilotSettings settings = CopilotSettings::claude("sekrit");
+			settings.url = "http://127.0.0.1:1";
+
+			CopilotClient client;
+			QSignalSpy failed(&client, &CopilotClient::failed);
+			client.ask(settings, "SYS", std::vector<CopilotTurn>{
+				CopilotTurn{"sekrit", "a"}, CopilotTurn{"user", "b"}});
+			QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 1, 20000);
+			qInfo().noquote() << "refusal:" << failed.at(0).at(0).toString();
+			QCOMPARE(failed.at(0).at(0).toString(),
+				QString("invalid turn role: [key]"));
+
+			client.ask(settings, "SYS", std::vector<CopilotTurn>{
+				CopilotTurn{"tool", "a"}});
+			client.cancel();
+			QTest::qWait(200);
+			QCOMPARE(failed.count(), 1);
+			QCOMPARE(client.isBusy(), false);
+		}
+
+		// Asked again after a refusal, with either overload, the client behaves
+		// normally - and two user turns in a row are no problem: there is no
+		// alternation rule and no limit on the number of turns.
+		{
+			FakeCopilotServer server;
+			QVERIFY(server.ok());
+			server.enqueueAnswer(200, "{\"choices\":[{\"message\":{\"content\":\""
+				"fourth\"}}]}", "\"d\"");
+
+			CopilotClient client;
+			QSignalSpy failed(&client, &CopilotClient::failed);
+			QSignalSpy finished(&client, &CopilotClient::finished);
+
+			client.ask(localSettings(server), "SYS", std::vector<CopilotTurn>{});
+			QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 1, 20000);
+
+			// no system prompt here, so the messages are exactly these four
+			// turns - a conversation with no assistant turn between them
+			client.ask(localSettings(server), QString(), std::vector<CopilotTurn>{
+				CopilotTurn{"user", "a"}, CopilotTurn{"user", "b"},
+				CopilotTurn{"user", "c"}, CopilotTurn{"user", "d"}});
+			QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, 20000);
+			QCOMPARE(failed.count(), 1);
+			QCOMPARE(finished.at(0).at(0).toString(), QString("fourth"));
+			QCOMPARE(server.requestCount(), 1);
+			const QJsonArray messages =
+				FakeCopilotServer::bodyOf(server.request(0))["messages"].toArray();
+			QCOMPARE(messages.size(), 4);
+		}
+	}
+
 private:
 };
 

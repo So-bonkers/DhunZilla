@@ -118,15 +118,48 @@ bool endpointOf(const CopilotSettings& settings, QString* endpoint,
 	return true;
 }
 
-//! The request body of one question: the local provider takes a system message
-//! in `messages`, Claude takes `system` beside them.
-QByteArray requestBody(const CopilotSettings& settings, const QString& system,
-	const QString& question)
+/**
+	\brief Checks the turn list of a conversation after the endpoint checks, in
+	the stated order, and names the first problem found. A turn's role is taken
+	exactly as it was given - "User", "user " and an empty role are all wrong -
+	and the role that is named in the error is the first wrong one in the list.
+*/
+bool turnsOk(const std::vector<CopilotTurn>& turns, QString* message)
 {
-	QJsonObject userMessage;
-	userMessage["role"] = QStringLiteral("user");
-	userMessage["content"] = question;
+	if (turns.empty())
+	{
+		*message = QStringLiteral("no question");
+		return false;
+	}
 
+	// Asked over the whole list before the start and the end of it, so that a
+	// wrong role anywhere - the middle or the last turn included - is what the
+	// caller hears about.
+	for (const CopilotTurn& turn : turns)
+	{
+		if (turn.role != QLatin1String("user")
+			&& turn.role != QLatin1String("assistant"))
+		{
+			*message = QStringLiteral("invalid turn role: %1").arg(turn.role);
+			return false;
+		}
+	}
+
+	if (turns.front().role != QLatin1String("user")
+		|| turns.back().role != QLatin1String("user"))
+	{
+		*message = QStringLiteral("turns must start and end with a user turn");
+		return false;
+	}
+	return true;
+}
+
+//! The request body of a conversation: the local provider takes a system
+//! message in `messages`, Claude takes `system` beside them. The turns go in as
+//! they are, in their own order, one message each.
+QByteArray requestBody(const CopilotSettings& settings, const QString& system,
+	const std::vector<CopilotTurn>& turns)
+{
 	QJsonArray messages;
 	if (settings.provider == CopilotSettings::Provider::Local && !system.isEmpty())
 	{
@@ -135,7 +168,13 @@ QByteArray requestBody(const CopilotSettings& settings, const QString& system,
 		systemMessage["content"] = system;
 		messages.append(systemMessage);
 	}
-	messages.append(userMessage);
+	for (const CopilotTurn& turn : turns)
+	{
+		QJsonObject turnMessage;
+		turnMessage["role"] = turn.role;
+		turnMessage["content"] = turn.content;
+		messages.append(turnMessage);
+	}
 
 	QJsonObject body;
 	body["model"] = settings.model;
@@ -246,6 +285,18 @@ bool CopilotClient::isBusy() const
 void CopilotClient::ask(const CopilotSettings& settings, const QString& system,
 	const QString& question)
 {
+	// One question is exactly a conversation of one user turn - the same
+	// request, endpoint and rules as the turn-list overload below.
+	const std::vector<CopilotTurn> turns = {
+		CopilotTurn{QStringLiteral("user"), question}
+	};
+	ask(settings, system, turns);
+}
+
+
+void CopilotClient::ask(const CopilotSettings& settings, const QString& system,
+	const std::vector<CopilotTurn>& turns)
+{
 	// One question at a time: a running request is dropped exactly like a
 	// cancel() would drop it, then this one takes its place.
 	cancel();
@@ -262,6 +313,18 @@ void CopilotClient::ask(const CopilotSettings& settings, const QString& system,
 		// Nothing was sent, but the caller is never called back from inside
 		// ask() - the error comes from the event loop like an answer does.
 		const QString text = redactKey(settings, message);
+		QTimer::singleShot(0, this, [this, generation, text]() {
+			settle(generation, false, text);
+		});
+		return;
+	}
+
+	QString turnMessage;
+	if (!turnsOk(turns, &turnMessage))
+	{
+		// A conversation that cannot be asked is refused the same way: nothing
+		// reaches the network, and the error comes from the event loop.
+		const QString text = redactKey(settings, turnMessage);
 		QTimer::singleShot(0, this, [this, generation, text]() {
 			settle(generation, false, text);
 		});
@@ -285,7 +348,7 @@ void CopilotClient::ask(const CopilotSettings& settings, const QString& system,
 	}
 
 	QNetworkReply* reply = m_manager.post(request,
-		requestBody(settings, system, question));
+		requestBody(settings, system, turns));
 	m_reply = reply;
 	connect(reply, &QNetworkReply::finished, this, [this, generation]() {
 		handleReply(generation);

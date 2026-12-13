@@ -27,6 +27,8 @@
 #ifndef LMMS_COPILOT_CLIENT_H
 #define LMMS_COPILOT_CLIENT_H
 
+#include <vector>
+
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QObject>
@@ -66,6 +68,20 @@ struct LMMS_EXPORT CopilotSettings
 
 
 /**
+	\brief One turn of a copilot conversation: what was said (`role` is "user"
+	or "assistant") and the text of it.
+
+	A turn is a plain pair of strings, sent to the provider exactly as it is
+	given - nothing is trimmed, reworded or dropped on the way there.
+*/
+struct LMMS_EXPORT CopilotTurn
+{
+	QString role;
+	QString content;
+};
+
+
+/**
 	\brief One question to a language model, without blocking the caller.
 
 	`ask()` only starts the request; the answer or the error arrives later from
@@ -91,6 +107,21 @@ public:
 	*/
 	void ask(const CopilotSettings& settings, const QString& system,
 		const QString& question);
+
+	/**
+		\brief The same question as a conversation: `turns` are the
+		question-answer pairs that came before, in the order they happened, and
+		the answer asked for is the one to the last of them. Exactly one
+		question's `ask()` is a conversation of one `user` turn, so this overload
+		sends the same request for it and follows every rule above.
+
+		The turn list has to start and end with a `user` turn, and every turn in
+		it has to be a `user` or an `assistant` one; a conversation that cannot
+		be asked is refused like an error found before sending. Nothing is sent
+		for it and nothing is stored: the turns are the request and nothing else.
+	*/
+	void ask(const CopilotSettings& settings, const QString& system,
+		const std::vector<CopilotTurn>& turns);
 
 	//! Aborts the running request and emits nothing for it - no answer, no
 	//! error, no timeout. Does nothing on an idle client.
