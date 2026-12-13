@@ -67,6 +67,21 @@ public:
 
 	void clear();
 
+	//! The effects of this chain in chain order - read-only. `children()` of
+	//! the chain is no substitute: an effect is not a child of the chain (a
+	//! plugin LMMS cannot load becomes a DummyEffect parented to the chain's
+	//! owner), and moveUp/moveDown reorder this vector only.
+	const std::vector<Effect*>& effects() const
+	{
+		return m_effects;
+	}
+
+	//! The chain's own on/off switch, stored in `m_enabledModel`.
+	bool isEnabled() const
+	{
+		return m_enabledModel.value();
+	}
+
 
 private:
 	using EffectList = std::vector<Effect*>;

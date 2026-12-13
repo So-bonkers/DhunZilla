@@ -28,6 +28,7 @@
 #include "versioninfo.h"
 
 #include <QDebug>
+#include <QEventLoop>
 #include <QFileInfo>
 #include <QLocale>
 #include <QTimer>
@@ -57,6 +58,8 @@
 
 #include "MainApplication.h"
 #include "ConfigManager.h"
+#include "CopilotClient.h"
+#include "CopilotContext.h"
 #include "DataFile.h"
 #include "NotePlayHandle.h"
 #include "embed.h"
@@ -168,6 +171,8 @@ void printHelp()
 		"  render <project> [options...]         Render given project file\n"
 		"  rendertracks <project> [options...]   Render each track to a different file\n"
 		"  importstems <json> <out> [--bpm N] [--source WAV]  Make project <out> from stem bundle <json>\n"
+		"  copilot-context <project> [--budget N] [--question TEXT]  Print the copilot context of <project> as JSON\n"
+		"  copilot-ask <project> <question> [--url U] [--model M]  Ask the local model a question about <project>\n"
 		"  resave <in> <out>                     Load project <in> and save it as <out>\n"
 		"  upgrade <in> [out]                    Upgrade file <in> and save as <out>\n"
 		"                                        Standard out is used if no output file\n"
@@ -263,6 +268,13 @@ int main( int argc, char * * argv )
 	// 0 can never be a tempo)
 	QString importStemsJson, importStemsOut, importStemsSource;
 	int importStemsTempo = 0;
+	// copilot-context and copilot-ask: which of the two was asked for, the
+	// project to read, the question, the token budget (0 = --budget not given)
+	// and the server to ask (--url/--model, empty = not given)
+	enum class CopilotAction { None, Context, Ask };
+	CopilotAction copilotAction = CopilotAction::None;
+	QString copilotProject, copilotQuestion, copilotUrl, copilotModel;
+	int copilotBudget = 0;
 
 	// first of two command-line parsing stages
 	for (int i = 1; i < argc; ++i)
@@ -293,6 +305,10 @@ int main( int argc, char * * argv )
 			coreOnly = true;
 		}
 		else if (arg == "importstems")
+		{
+			coreOnly = true;
+		}
+		else if (arg == "copilot-context" || arg == "copilot-ask")
 		{
 			coreOnly = true;
 		}
@@ -530,6 +546,121 @@ int main( int argc, char * * argv )
 
 					importStemsSource = QString::fromLocal8Bit( argv[sourceIndex] );
 					i = sourceIndex;
+				}
+				else
+				{
+					break;
+				}
+			}
+		}
+		else if( arg == "copilot-context" || arg == "copilot-ask" )
+		{
+			const bool asking = ( arg == "copilot-ask" );
+			copilotAction = asking ? CopilotAction::Ask : CopilotAction::Context;
+
+			++i;
+
+			if( i == argc )
+			{
+				return noInputFileError();
+			}
+
+			copilotProject = QString::fromLocal8Bit( argv[i] );
+
+			// copilot-ask takes its question right after the project
+			if( asking )
+			{
+				++i;
+
+				if( i == argc )
+				{
+					return usageError( "No question specified" );
+				}
+
+				copilotQuestion = QString::fromLocal8Bit( argv[i] );
+
+				if( copilotQuestion.isEmpty() )
+				{
+					return usageError( "No question specified" );
+				}
+			}
+
+			// --budget and --question (copilot-context) or --url and --model
+			// (copilot-ask) are optional, come in this order and each take a
+			// value; anything else ends the option list.
+			while( argc > i+1 )
+			{
+				const QString option = QString::fromLocal8Bit( argv[i+1] );
+
+				if( option == "--budget" && !asking )
+				{
+					const int budgetIndex = i + 2;
+
+					bool ok = false;
+					const int budget = budgetIndex < argc
+						? QString::fromLocal8Bit( argv[budgetIndex] ).toInt( &ok )
+						: 0;
+					if( !ok || budget < 1 )
+					{
+						return usageError( "Invalid budget" );
+					}
+
+					copilotBudget = budget;
+					i = budgetIndex;
+				}
+				else if( option == "--question" && !asking )
+				{
+					const int valueIndex = i + 2;
+
+					if( valueIndex >= argc )
+					{
+						return usageError( "No question specified" );
+					}
+
+					copilotQuestion = QString::fromLocal8Bit( argv[valueIndex] );
+
+					if( copilotQuestion.isEmpty() )
+					{
+						return usageError( "No question specified" );
+					}
+
+					i = valueIndex;
+				}
+				else if( option == "--url" && asking )
+				{
+					const int valueIndex = i + 2;
+
+					if( valueIndex >= argc )
+					{
+						return usageError( "No URL specified" );
+					}
+
+					copilotUrl = QString::fromLocal8Bit( argv[valueIndex] );
+
+					if( copilotUrl.isEmpty() )
+					{
+						return usageError( "No URL specified" );
+					}
+
+					i = valueIndex;
+				}
+				else if( option == "--model" && asking )
+				{
+					const int valueIndex = i + 2;
+
+					if( valueIndex >= argc )
+					{
+						return usageError( "No model specified" );
+					}
+
+					copilotModel = QString::fromLocal8Bit( argv[valueIndex] );
+
+					if( copilotModel.isEmpty() )
+					{
+						return usageError( "No model specified" );
+					}
+
+					i = valueIndex;
 				}
 				else
 				{
@@ -929,6 +1060,111 @@ int main( int argc, char * * argv )
 
 		printf( "Imported %d stems into %s\n", stemTracks,
 				importStemsOut.toUtf8().constData() );
+		return EXIT_SUCCESS;
+	}
+
+	// if we are asked for the copilot context of a project, or for an answer
+	// about it, read the project without starting the GUI - copilot-ask waits
+	// in its own event loop for the one answer, which the client itself never
+	// does
+	if( copilotAction != CopilotAction::None )
+	{
+		// nothing is read and no engine is started for a project that is not
+		// there, empty or unreadable
+		const QFileInfo projectFile( copilotProject );
+		if( !projectFile.isFile() || !projectFile.isReadable()
+			|| projectFile.size() == 0 )
+		{
+			fprintf( stderr, "Could not read %s\n",
+					copilotProject.toUtf8().constData() );
+			return EXIT_FAILURE;
+		}
+
+		Engine::init( true );
+
+		Engine::getSong()->loadProject( copilotProject );
+
+		const QByteArray copilotContext = copilotContextJson(
+			Engine::getSong(),
+			copilotBudget > 0 ? copilotBudget : DefaultCopilotContextBudget,
+			copilotQuestion );
+
+		if( copilotAction == CopilotAction::Context )
+		{
+			delete app;
+			Engine::destroy();
+			NotePlayHandleManager::free();
+
+			// the JSON bytes and nothing else on stdout, so that the output of
+			// two runs is the same bytes
+			fwrite( copilotContext.constData(), 1, copilotContext.size(),
+				stdout );
+			fputc( '\n', stdout );
+			fflush( stdout );
+
+			return EXIT_SUCCESS;
+		}
+
+		CopilotSettings settings;
+		if( !copilotUrl.isEmpty() )
+		{
+			settings.url = copilotUrl;
+		}
+		if( !copilotModel.isEmpty() )
+		{
+			settings.model = copilotModel;
+		}
+
+		// The answer rules of a question asked from the command line: one line,
+		// single spaces, plain quotes inside.
+		const QString systemPrompt = QStringLiteral(
+			"You answer questions about one LMMS music project. Answer only from "
+			"the CONTEXT JSON in the user message. Name tracks and mixer channels "
+			"exactly as they are named in it. If the context does not contain the "
+			"answer, say \"not in the project\". Never claim to have changed "
+			"anything: you cannot change the project." );
+
+		const QString userMessage = QStringLiteral( "CONTEXT:\n%1\n\nQUESTION:\n%2" )
+			.arg( QString::fromUtf8( copilotContext ), copilotQuestion );
+
+		bool answered = false;
+		QString answer;
+		QString failure;
+		{
+			CopilotClient client;
+			QEventLoop loop;
+
+			QObject::connect( &client, &CopilotClient::finished, &loop,
+				[&]( const QString& text )
+				{
+					answered = true;
+					answer = text;
+					loop.quit();
+				} );
+			QObject::connect( &client, &CopilotClient::failed, &loop,
+				[&]( const QString& message )
+				{
+					failure = message;
+					loop.quit();
+				} );
+
+			client.ask( settings, systemPrompt, userMessage );
+
+			loop.exec();
+		}
+
+		delete app;
+		Engine::destroy();
+		NotePlayHandleManager::free();
+
+		if( !answered )
+		{
+			fprintf( stderr, "Copilot failed: %s\n",
+					failure.toUtf8().constData() );
+			return EXIT_FAILURE;
+		}
+
+		printf( "%s\n", answer.toUtf8().constData() );
 		return EXIT_SUCCESS;
 	}
 

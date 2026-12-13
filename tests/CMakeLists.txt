@@ -15,6 +15,8 @@ set(LMMS_TESTS
 	src/core/AutomatableModelTest.cpp
 	src/core/BandEnergyTest.cpp
 	src/core/ControlCatalogTest.cpp
+	src/core/CopilotClientTest.cpp
+	src/core/CopilotContextTest.cpp
 	src/core/DetectClipKeyTest.cpp
 	src/core/DetectKeyWindowTest.cpp
 	src/core/DetectSampleKeyWindowTest.cpp

@@ -23,6 +23,8 @@ set(LMMS_SRCS
 	core/ControlCatalog.cpp
 	core/Controller.cpp
 	core/ControllerConnection.cpp
+	core/CopilotClient.cpp
+	core/CopilotContext.cpp
 	core/DataFile.cpp
 	core/DetectClipKey.cpp
 	core/DrumSynth.cpp
