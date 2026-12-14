@@ -292,6 +292,62 @@ private slots:
 		QCOMPARE(window.rowCount(), 1);
 		QVERIFY2(longest < 100, qPrintable(QString("longest gap %1 ms").arg(longest)));
 	}
+
+	void cancel_button_only_shown_while_indexing()
+	{
+		auto tmp = QTemporaryDir{};
+		const auto root = tmp.filePath("root");
+		makeFolder(root);
+		const auto cache = tmp.filePath("c.json");
+
+		{
+			auto window = SimilarSamplesWindow{root + "/r2.wav", root, cache, {}};
+			window.show();
+			auto button = window.findChild<QPushButton*>();
+			QVERIFY(button != nullptr);
+			// while the search runs the button is there and clickable
+			QVERIFY(window.isBuilding());
+			QCOMPARE(window.rowCount(), 0);
+			QVERIFY(button->isVisible());
+			QVERIFY(button->isEnabled());
+
+			QTRY_VERIFY_WITH_TIMEOUT(!window.isBuilding(), 30000);
+			QCOMPARE(window.rowCount(), 10);
+			QCOMPARE(window.statusText(), QString("Samples that sound like r2.wav:"));
+			// everything else in the window stays as it was
+			auto progress = window.findChild<QProgressBar*>();
+			QVERIFY(progress != nullptr);
+			QVERIFY(progress->isVisible());
+			QCOMPARE(progress->maximum(), 14);
+			QCOMPARE(progress->value(), 14);
+			QVERIFY(!button->isVisible());
+			QVERIFY(!button->isEnabled());
+
+			// a window whose search has ended is not a new search: close() only hides it
+			window.close();
+			window.show();
+			QCOMPARE(window.rowCount(), 10);
+			QVERIFY(!button->isVisible());
+			QVERIFY(!button->isEnabled());
+		}
+
+		// the next search is a new window: the button shows again, then hides again
+		{
+			auto next = SimilarSamplesWindow{root + "/r2.wav", root, cache, {}};
+			next.show();
+			auto button = next.findChild<QPushButton*>();
+			QVERIFY(button != nullptr);
+			QVERIFY(next.isBuilding());
+			QCOMPARE(next.rowCount(), 0);
+			QVERIFY(button->isVisible());
+			QVERIFY(button->isEnabled());
+
+			QTRY_VERIFY_WITH_TIMEOUT(!next.isBuilding(), 30000);
+			QCOMPARE(next.rowCount(), 10);
+			QVERIFY(!button->isVisible());
+			QVERIFY(!button->isEnabled());
+		}
+	}
 };
 
 QTEST_MAIN(SimilarSamplesWindowTest)

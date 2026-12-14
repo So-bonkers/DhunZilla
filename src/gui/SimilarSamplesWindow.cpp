@@ -196,6 +196,7 @@ void SimilarSamplesWindow::cancel()
 	m_timer->stop();
 	m_building = false;
 	m_cancelButton->setEnabled(false);
+	m_cancelButton->setVisible(false);
 	m_status->setText(tr("Cancelled."));
 	m_tree->clear();
 }
@@ -257,6 +258,7 @@ void SimilarSamplesWindow::finish()
 	m_timer->stop();
 	m_building = false;
 	m_cancelButton->setEnabled(false);
+	m_cancelButton->setVisible(false);
 	m_future.get();
 
 	auto matches = std::vector<SampleIndex::Match>{};
