@@ -80,6 +80,17 @@ namespace ai {
 	thread. The only place anything blocks is inside the sidecar client, which
 	keeps processing events while a request is out; the job itself just arms
 	timers. Nothing here opens, reads or writes `audioFile`.
+
+	A transcription that added its track stores one <job> record of itself in
+	the open song before finished() is emitted: kind "transcribe", the job id
+	the submit answered, the done snapshot's backend, the moment of the record
+	in UTC, the audio file as the clean absolute path and the MIDI file the
+	snapshot named as its one output file. A job that ends any other way -
+	failed, cancelled, timed out, refused before it got that far, or a MIDI file
+	without notes - stores nothing at all, not even an <aidata> element. A
+	record the project refuses is only reported with a warning: the track and
+	the finished() signal are unaffected. None of it is written to disk here:
+	the record reaches the project file with the user's next save.
 */
 class LMMS_EXPORT TranscribeJob : public QObject
 {

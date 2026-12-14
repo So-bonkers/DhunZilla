@@ -35,12 +35,15 @@
 
 #include <QCoreApplication>
 #include <QByteArray>
+#include <QDateTime>
 #include <QDeadlineTimer>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QHostAddress>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QPair>
 #include <QQueue>
 #include <QScopeGuard>
 #include <QStringList>
@@ -49,6 +52,7 @@
 #include <QTemporaryDir>
 #include <QTimer>
 
+#include "AiJobRecords.h"
 #include "Engine.h"
 #include "Instrument.h"
 #include "InstrumentTrack.h"
@@ -2304,6 +2308,386 @@ private slots:
 			pumpEventsFor(200);
 			QCOMPARE(fake.requestCount(), 2);
 		}
+	}
+
+	// A transcription that added its track leaves exactly one record of itself in
+	// the open song, and that record is already there when finished() is emitted:
+	// the job id the SUBMIT answered - never the "job_id" the done snapshot
+	// repeats -, kind "transcribe", the snapshot's "backend" (empty when that key
+	// is absent or is not a string), an empty modelVersion and no results, the
+	// audio file of the job as the clean absolute path while the "audio_path" that
+	// went to the sidecar stayed the relative path exactly as given, and exactly
+	// ONE output file: the "artifacts.midi" string of the snapshot unchanged, its
+	// ".." still in it, and nothing else of that result object. "created" is the
+	// moment of the record in UTC, so read back with Qt::ISODate it stands within
+	// seconds of QDateTime::currentDateTimeUtc() on a machine that is not in UTC.
+	// The record survives saveProjectFile() and loadProject() with every field
+	// unchanged, and nothing of the job wrote a file on the way. Two jobs whose id
+	// is the same leave one record, jobs of different ids leave both, after
+	// everything the song already held. A job that does not get that far -
+	// cancelled, failed, timed out, a refused submit, a snapshot without a result
+	// or without artifacts, a "midi" that is not a string, a relative "midi", an
+	// unreadable .mid, a note list the importer refuses - stores nothing at all,
+	// not even an <aidata> element, and so does the finished(0) of a .mid without
+	// a single note. A job id the records refuse is only reported with a warning:
+	// that job still ends finished(1) with its track in the song and no record.
+	void a_finished_transcription_stores_one_job_record()
+	{
+		using namespace lmms;
+		using namespace lmms::ai;
+
+		QTemporaryDir dir;
+		QVERIFY(dir.isValid());
+
+		// The job is given a RELATIVE source with a "." and a ".." in it, so its
+		// record has to show the clean absolute path while the submit sends that
+		// very relative path. The working directory is the temporary dir and goes
+		// back whatever this slot does.
+		const QString workingDirectoryBefore = QDir::currentPath();
+		QVERIFY(QDir::setCurrent(dir.path()));
+		const auto workingDirectoryGuard = qScopeGuard(
+			[workingDirectoryBefore]() { QDir::setCurrent(workingDirectoryBefore); });
+		QVERIFY(QDir().mkpath(dir.path() + "/jobs dir"));
+
+		const QString absoluteMidi = dir.path() + "/sidecar_output.mid";
+		QVERIFY(writeFile(absoluteMidi, midiFileOf(threeNoteEvents())));
+		// The path the snapshot names goes through a directory and back out again:
+		// the record keeps that string as it is, because it is the very file this
+		// job read its notes out of.
+		const QString midiWithDots = dir.path() + "/jobs dir/../sidecar_output.mid";
+		const QString emptyMidi = dir.path() + "/no_notes.mid";
+		QVERIFY(writeFile(emptyMidi, midiFileOf(noNoteEvents())));
+		const QString farAwayMidi = dir.path() + "/far_away.mid";
+		QVERIFY(writeFile(farAwayMidi, midiFileOf(farAwayNoteEvents(), 1)));
+		const QString notMidi = dir.path() + "/notmidi.mid";
+		QVERIFY(writeFile(notMidi, "this is not a standard MIDI file"));
+
+		const QString audioFile = "./sub dir/../take one.wav";
+		const QString absoluteAudio = QDir::currentPath() + "/take one.wav";
+
+		Song* song = Engine::getSong();
+		const auto storedIds = [song]()
+			{
+				QStringList ids;
+				for (const AiJobRecord& record : aiJobRecords(song))
+				{
+					ids << record.id;
+				}
+				return ids;
+			};
+		// An earlier slot already ran a job whose id is "j7", and that record stays
+		// exactly where it stands.
+		const QStringList idsBefore = storedIds();
+		const int tracksBefore = static_cast<int>(song->tracks().size());
+		const QStringList filesOnDiskBefore = QDir(dir.path())
+			.entryList(QDir::Files, QDir::Name);
+		QVERIFY(!filesOnDiskBefore.contains("transcriptions.mmp"));
+
+		// How one of the runs below ended.
+		struct Outcome
+		{
+			int finishedCount = 0;
+			int tracksAdded = 0;
+			int failedCount = 0;
+			QString failure;
+		};
+		// Runs one job against a sidecar that answers exactly this submit and this
+		// snapshot - the snapshot's own "job_id" is the fixed "j7" of
+		// doneSnapshot(), while the submit answers the id given here. An empty
+		// snapshot asks for nothing, and a jobTimeout of -1 keeps the default.
+		auto runJob = [](const QString& submittedJobId, const QByteArray& snapshot,
+			const QString& source, int jobTimeoutMs = -1)
+			{
+				FakeSidecar fake;
+				fake.enqueue({202, "{\"job_id\":\"" + submittedJobId.toUtf8() + "\"}",
+					true, 0});
+				if (!snapshot.isEmpty())
+				{
+					fake.enqueue({200, snapshot, true, 0});
+				}
+
+				TranscribeJob job(fake.port(), source);
+				job.setPollInterval(5);
+				if (jobTimeoutMs >= 0)
+				{
+					job.setJobTimeout(jobTimeoutMs);
+				}
+				QSignalSpy finishedSpy(&job, &TranscribeJob::finished);
+				QSignalSpy failedSpy(&job, &TranscribeJob::failed);
+				job.start();
+				pumpUntil([&job]() { return !job.running(); }, 8000);
+				return Outcome{finishedSpy.count(),
+					finishedSpy.isEmpty() ? 0 : finishedSpy.at(0).at(0).toInt(),
+					failedSpy.count(),
+					failedSpy.isEmpty() ? QString() : failedSpy.at(0).at(0).toString()};
+			};
+
+		// The one run that is spelled out: the submit answers an id the snapshot
+		// does not name, so a record of the snapshot's id would be a record nobody
+		// asked for.
+		{
+			FakeSidecar fake;
+			QVERIFY(fake.ok());
+			fake.enqueue({202, "{\"job_id\":\"jrec-1\"}", true, 0});
+			fake.enqueue({200, doneSnapshot(midiWithDots), true, 0});
+
+			TranscribeJob job(fake.port(), audioFile);
+			job.setPollInterval(5);
+			QSignalSpy finishedSpy(&job, &TranscribeJob::finished);
+			QSignalSpy failedSpy(&job, &TranscribeJob::failed);
+
+			// What the song holds at the very moment finished() is emitted: the
+			// record has to be in there already, next to the new track.
+			int recordsAtFinished = -1;
+			int tracksAtFinished = -1;
+			connect(&job, &TranscribeJob::finished, &job,
+				[song, &recordsAtFinished, &tracksAtFinished](int)
+				{
+					recordsAtFinished = static_cast<int>(aiJobRecords(song).size());
+					tracksAtFinished = static_cast<int>(song->tracks().size());
+				});
+
+			job.start();
+			QVERIFY2(pumpUntil([&job]() { return !job.running(); }, 8000),
+				"the done snapshot never ended the job");
+
+			QCOMPARE(failedSpy.count(), 0);
+			QCOMPARE(finishedSpy.count(), 1);
+			QCOMPARE(finishedSpy.at(0).at(0).toInt(), 1);
+			QCOMPARE(recordsAtFinished, static_cast<int>(idsBefore.size()) + 1);
+			QCOMPARE(tracksAtFinished, tracksBefore + 1);
+			QCOMPARE(static_cast<int>(song->tracks().size()), tracksBefore + 1);
+			QCOMPARE(song->tracks()[tracksBefore]->name(), QString("take one"));
+			QCOMPARE(fake.requestCount(), 2);
+			QVERIFY2(fake.request(1).startsWith("GET /jobs/jrec-1 HTTP/1.1\r\n"),
+				fake.request(1).constData());
+			// The audio path the sidecar was sent is the relative path as given.
+			const QJsonObject sentParams =
+				sentBody(fake.request(0)).value("params").toObject();
+			QCOMPARE(sentParams.value("audio_path").toString(), audioFile);
+			// Nothing of the job went to disk: the temporary dir holds exactly the
+			// fixture files it held before, and no project file.
+			QCOMPARE(QDir(dir.path()).entryList(QDir::Files, QDir::Name),
+				filesOnDiskBefore);
+		}
+
+		// Every field of the record that is stored.
+		const auto stored = findAiJobRecord(song, "jrec-1");
+		QVERIFY2(stored.has_value(), "the finished transcription stored no record");
+		QCOMPARE(stored->id, QString("jrec-1"));
+		QCOMPARE(stored->kind, QString("transcribe"));
+		QCOMPARE(stored->backend, QString("basicpitch"));
+		QCOMPARE(stored->modelVersion, QString());
+		QCOMPARE(static_cast<int>(stored->results.count()), 0);
+		// The relative source shows up as the clean absolute path - no ".", no
+		// ".." - and not the file the job was given.
+		QCOMPARE(stored->sourceFile, absoluteAudio);
+		QVERIFY(QFileInfo(stored->sourceFile).isAbsolute());
+		QCOMPARE(stored->sourceFile, QDir::cleanPath(stored->sourceFile));
+		QVERIFY(stored->sourceFile != audioFile);
+		// The one output file is the snapshot's "artifacts.midi" string unchanged,
+		// ".." and all, and neither raw_dir nor provenance_file came along.
+		const QStringList expectedOutputs = QStringList() << midiWithDots;
+		QCOMPARE(stored->outputFiles, expectedOutputs);
+		QCOMPARE(static_cast<int>(stored->outputFiles.count()), 1);
+		// It was not cleaned, not resolved and not made relative: the cleaned path
+		// is a different string, and that is not what stands in the record.
+		QVERIFY(stored->outputFiles.first().contains("/../"));
+		QVERIFY(stored->outputFiles.first() != QDir::cleanPath(midiWithDots));
+		QCOMPARE(static_cast<int>(stored->created.size()), 20);
+		// Qt::ISODate reads the trailing "Z" as UTC, so a record written from the
+		// local clock on a machine that is not in UTC is hours off here.
+		const QDateTime created = QDateTime::fromString(stored->created, Qt::ISODate);
+		QVERIFY2(created.isValid(), qPrintable(stored->created));
+		const qint64 utcDrift = qAbs(created.secsTo(QDateTime::currentDateTimeUtc()));
+		QVERIFY2(utcDrift <= 5, qPrintable(QStringLiteral("created \"%1\" is %2 s "
+			"off the current UTC time").arg(stored->created).arg(utcDrift)));
+		qDebug().noquote() << QStringLiteral("created \"%1\" read back with "
+			"Qt::ISODate is %2 s off QDateTime::currentDateTimeUtc(), which is %3 "
+			"right now").arg(stored->created).arg(utcDrift)
+			.arg(QDateTime::currentDateTimeUtc().toString("yyyy-MM-ddTHH:mm:ssZ"));
+		qDebug().noquote() << QStringLiteral("the finished transcription stored "
+			"id=%1 kind=%2 backend=%3 model=%4 created=%5 source=%6 outputs=%7")
+			.arg(stored->id, stored->kind, stored->backend,
+				stored->modelVersion.isEmpty() ? QStringLiteral("(none)")
+					: stored->modelVersion,
+				stored->created, stored->sourceFile, stored->outputFiles.join(", "));
+
+		// It survives a save and a reload with every field unchanged; this slot's
+		// saveProjectFile is the only thing that wrote a file.
+		const QString projectFile = dir.path() + "/transcriptions.mmp";
+		QVERIFY(song->saveProjectFile(projectFile));
+		song->loadProject(projectFile);
+		const auto reloaded = findAiJobRecord(song, "jrec-1");
+		QVERIFY2(reloaded.has_value(), "the record did not survive save and load");
+		QCOMPARE(reloaded->id, stored->id);
+		QCOMPARE(reloaded->kind, stored->kind);
+		QCOMPARE(reloaded->backend, stored->backend);
+		QCOMPARE(reloaded->modelVersion, stored->modelVersion);
+		QCOMPARE(reloaded->created, stored->created);
+		QCOMPARE(reloaded->sourceFile, stored->sourceFile);
+		QCOMPARE(reloaded->outputFiles, stored->outputFiles);
+		QCOMPARE(static_cast<int>(reloaded->results.count()), 0);
+		qDebug().noquote() << QStringLiteral("the saved and loaded project still "
+			"holds the record of \"%1\" from \"%2\"").arg(reloaded->id,
+			reloaded->sourceFile);
+
+		// Twice under one job id: one record, not two.
+		const int recordsBeforeRepeats = static_cast<int>(aiJobRecords(song).size());
+		Outcome outcome = runJob("jrec-2", doneSnapshot(midiWithDots), audioFile);
+		QCOMPARE(outcome.finishedCount, 1);
+		QCOMPARE(outcome.tracksAdded, 1);
+		QCOMPARE(outcome.failedCount, 0);
+		outcome = runJob("jrec-2", doneSnapshot(midiWithDots), audioFile);
+		QCOMPARE(outcome.finishedCount, 1);
+		QCOMPARE(outcome.tracksAdded, 1);
+		QCOMPARE(outcome.failedCount, 0);
+		const auto repeated = findAiJobRecord(song, "jrec-2");
+		QVERIFY(repeated.has_value());
+		QCOMPARE(repeated->outputFiles, expectedOutputs);
+		QCOMPARE(static_cast<int>(aiJobRecords(song).size()),
+			recordsBeforeRepeats + 1);
+
+		// A done snapshot with no "backend" key, and one whose "backend" is not a
+		// string: the record is stored all the same, with an empty backend.
+		const QByteArray noBackend = QByteArray("{\"job_id\":\"j7\","
+			"\"task\":\"transcribe\",\"state\":\"done\",\"progress\":1.0,"
+			"\"result\":{\"artifacts\":{\"midi\":\"") + midiWithDots.toUtf8()
+			+ "\"},\"raw_dir\":null,\"provenance_file\":\"/j/provenance.json\"}}";
+		const QByteArray nonStringBackend = QByteArray("{\"job_id\":\"j7\","
+			"\"backend\":7,\"state\":\"done\",\"result\":{\"artifacts\":{\"midi\":\"")
+			+ midiWithDots.toUtf8() + "\"}}}";
+		const QList<QPair<QString, QByteArray>> backendlessRuns = {
+			{"jrec-3", noBackend},
+			{"jrec-4", nonStringBackend},
+		};
+		for (const QPair<QString, QByteArray>& run : backendlessRuns)
+		{
+			outcome = runJob(run.first, run.second, audioFile);
+			QCOMPARE(outcome.finishedCount, 1);
+			QCOMPARE(outcome.tracksAdded, 1);
+			QCOMPARE(outcome.failedCount, 0);
+
+			const auto withoutBackend = findAiJobRecord(song, run.first);
+			QVERIFY2(withoutBackend.has_value(), qPrintable(run.first));
+			QCOMPARE(withoutBackend->backend, QString());
+			QCOMPARE(withoutBackend->kind, QString("transcribe"));
+			QCOMPARE(withoutBackend->modelVersion, QString());
+			QCOMPARE(withoutBackend->outputFiles, expectedOutputs);
+		}
+
+		// Every record this slot added stands after everything the song already
+		// held, in the order they were added.
+		QStringList expectedIds = idsBefore;
+		expectedIds << QStringLiteral("jrec-1") << QStringLiteral("jrec-2")
+			<< QStringLiteral("jrec-3") << QStringLiteral("jrec-4");
+		QCOMPARE(storedIds(), expectedIds);
+
+		// A job that does not get that far stores nothing at all and adds no track.
+		const int tracksBeforeFailures = static_cast<int>(song->tracks().size());
+		struct NoRecordCase
+		{
+			QString id;
+			QByteArray snapshot;
+			int jobTimeoutMs;
+			QString failure;
+		};
+		const QList<NoRecordCase> noRecordCases = {
+			{"jrec-5", "{\"job_id\":\"jrec-5\",\"state\":\"cancelled\"}", -1,
+				"job jrec-5 cancelled"},
+			{"jrec-6", "{\"job_id\":\"jrec-6\",\"state\":\"failed\",\"error\":"
+				"{\"code\":\"model\",\"message\":\"model not downloaded\","
+				"\"retryable\":false}}", -1,
+				"job jrec-6 failed: model not downloaded"},
+			{"jrec-7", QByteArray(), 0, "sidecar job timed out after 0 ms"},
+			{"jrec-8", "{\"job_id\":\"jrec-8\",\"state\":\"done\",\"progress\":1}",
+				-1, "no result for job jrec-8"},
+			{"jrec-9", "{\"job_id\":\"jrec-9\",\"state\":\"done\",\"result\":"
+				"{\"raw_dir\":null}}", -1, "no MIDI file for job jrec-9"},
+			{"jrec-10", "{\"job_id\":\"jrec-10\",\"state\":\"done\",\"result\":"
+				"{\"artifacts\":{\"midi\":7}}}", -1, "no MIDI file for job jrec-10"},
+			{"jrec-11", doneSnapshot("jobs dir/../sidecar_output.mid"), -1,
+				"artifacts.midi must be an absolute path: "
+				"jobs dir/../sidecar_output.mid"},
+			{"jrec-12", doneSnapshot(notMidi), -1, "not a SMF file"},
+			{"jrec-13", doneSnapshot(farAwayMidi), -1,
+				"note 1 is too far into the song"},
+		};
+		for (const NoRecordCase& testCase : noRecordCases)
+		{
+			outcome = runJob(testCase.id, testCase.snapshot, audioFile,
+				testCase.jobTimeoutMs);
+			QCOMPARE(outcome.finishedCount, 0);
+			QCOMPARE(outcome.failedCount, 1);
+			QCOMPARE(outcome.failure, testCase.failure);
+			QVERIFY2(!findAiJobRecord(song, testCase.id).has_value(),
+				qPrintable(QStringLiteral("%1 stored a record").arg(testCase.id)));
+		}
+		// A submit that was refused never got a job id at all.
+		{
+			TranscribeJob refused(0, audioFile);
+			refused.setPollInterval(5);
+			QSignalSpy finishedSpy(&refused, &TranscribeJob::finished);
+			QSignalSpy failedSpy(&refused, &TranscribeJob::failed);
+			refused.start();
+			QVERIFY2(pumpUntil([&refused]() { return !refused.running(); }, 8000),
+				"the refused submit never ended the job");
+			QCOMPARE(finishedSpy.count(), 0);
+			QCOMPARE(failedSpy.count(), 1);
+			QCOMPARE(failedSpy.at(0).at(0).toString(),
+				QString("invalid sidecar port 0"));
+		}
+		// A "done" snapshot whose .mid holds not a single note: finished(0), no
+		// track - and nothing to attribute to a job.
+		outcome = runJob("jrec-14", doneSnapshot(emptyMidi), audioFile);
+		QCOMPARE(outcome.finishedCount, 1);
+		QCOMPARE(outcome.tracksAdded, 0);
+		QCOMPARE(outcome.failedCount, 0);
+		QVERIFY2(!findAiJobRecord(song, "jrec-14").has_value(),
+			"a MIDI file without notes stored a record");
+
+		QCOMPARE(storedIds(), expectedIds);
+		QCOMPARE(static_cast<int>(song->tracks().size()), tracksBeforeFailures);
+
+		// A job id the records refuse - the sidecar answers what it likes - is only
+		// reported: the transcription still ends finished(1) with its track in the
+		// song, stores no record and does not fail.
+		outcome = runJob("jrec/3", doneSnapshot(midiWithDots), audioFile);
+		QCOMPARE(outcome.finishedCount, 1);
+		QCOMPARE(outcome.tracksAdded, 1);
+		QCOMPARE(outcome.failedCount, 0);
+		QCOMPARE(static_cast<int>(song->tracks().size()), tracksBeforeFailures + 1);
+		QCOMPARE(song->tracks()[tracksBeforeFailures]->name(), QString("take one"));
+		QVERIFY2(!findAiJobRecord(song, "jrec/3").has_value(),
+			"a refused job id stored a record");
+		QCOMPARE(storedIds(), expectedIds);
+
+		// A project that only ever saw jobs that store nothing keeps its missing
+		// <aidata> element: not an empty one, none at all.
+		song->clearProject();
+		const QString freshFile = dir.path() + "/fresh.mmp";
+		QVERIFY(song->saveProjectFile(freshFile));
+		song->loadProject(freshFile);
+		QVERIFY2(song->aiData().isNull(), "the fresh project has an <aidata>");
+		const int freshTracks = static_cast<int>(song->tracks().size());
+		for (const NoRecordCase& testCase : noRecordCases)
+		{
+			outcome = runJob(testCase.id + "-fresh", testCase.snapshot, audioFile,
+				testCase.jobTimeoutMs);
+			QCOMPARE(outcome.finishedCount, 0);
+			QCOMPARE(outcome.failedCount, 1);
+		}
+		outcome = runJob("jrec-14-fresh", doneSnapshot(emptyMidi), audioFile);
+		QCOMPARE(outcome.finishedCount, 1);
+		QCOMPARE(outcome.tracksAdded, 0);
+		QCOMPARE(static_cast<int>(song->tracks().size()), freshTracks);
+		QVERIFY2(song->aiData().isNull(), "a job that stores nothing created an "
+			"<aidata> element");
+		QCOMPARE(static_cast<int>(aiJobRecords(song).size()), 0);
+		qDebug().noquote() << QStringLiteral("%1 jobs that ended without a record "
+			"left <aidata> %2").arg(static_cast<int>(noRecordCases.size()))
+			.arg(song->aiData().isNull() ? QStringLiteral("absent")
+				: QStringLiteral("present"));
 	}
 };
 

@@ -27,12 +27,14 @@
 
 #include "TranscribeJob.h"
 
+#include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QPointer>
 
+#include "AiJobRecords.h"
 #include "AiSidecarClient.h"
 #include "Engine.h"
 #include "MidiFileReader.h"
@@ -61,6 +63,41 @@ int percentOf(double progress)
 		return 0;
 	}
 	return static_cast<int>(progress * 100.0);
+}
+
+// The record of a transcription that finished and added its track: which job ran
+// (the id the submit answered, which every request and message of that job also
+// names - never the id the snapshot repeats), over which audio file, and which
+// MIDI file it read its notes out of. "created" is the moment of the record in
+// UTC: the local clock would read differently on every machine. No key of a real
+// transcribe snapshot names a model or a model version, so none is read for it,
+// and a transcription records no answer beyond the file itself. The other keys of
+// that result object - "raw_dir", "provenance_file" - mean nothing to a record.
+// Only the source path is made absolute, because the record is read back on
+// another day in another working directory; the MIDI path stays exactly as the
+// snapshot gave it, since that is the very file this job opened. This only builds
+// the record; storing it in the open song is the caller's.
+AiJobRecord transcriptionJobRecord(const QString& jobId, const QJsonObject& status,
+	const QString& audioFile, const QString& midiFile)
+{
+	AiJobRecord record;
+	record.id = jobId;
+	record.kind = QStringLiteral("transcribe");
+	// Only a value that is a string names a backend; a missing or foreign one
+	// records nothing.
+	const QJsonValue backendValue = status.value("backend");
+	if (backendValue.isString())
+	{
+		record.backend = backendValue.toString();
+	}
+	record.created = QDateTime::currentDateTimeUtc()
+		.toString(QStringLiteral("yyyy-MM-ddTHH:mm:ssZ"));
+	// QFileInfo resolves "." and ".." itself, so one call gives the clean
+	// absolute path of what the constructor got - which is not what was sent to
+	// the sidecar, and that stays as it was given.
+	record.sourceFile = QFileInfo(audioFile).absoluteFilePath();
+	record.outputFiles << midiFile;
+	return record;
 }
 
 } // namespace
@@ -306,6 +343,21 @@ void TranscribeJob::poll()
 		{
 			failWith(importError);
 			return;
+		}
+		// The record of this job goes into the open song before finished() is
+		// emitted, so a slot of that signal - the progress window - already finds
+		// it there next to the new track. Only the song is touched: nothing here
+		// writes a file, and nothing of it reaches the project file before the
+		// user's next save. A record the records refuse - a job id with a
+		// character they do not allow - is only reported: the track is already in
+		// the song and stays there, and the job ends as finished.
+		const AiJobRecord record =
+			transcriptionJobRecord(m_jobId, status, m_audioFile, midiFile);
+		QString recordError;
+		if (!addAiJobRecord(Engine::getSong(), record, &recordError))
+		{
+			qWarning("could not store the job record of transcription %s: %s",
+				m_jobId.toUtf8().constData(), recordError.toUtf8().constData());
 		}
 		// One track, however many notes went into it.
 		finishWith(1);
