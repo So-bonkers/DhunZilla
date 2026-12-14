@@ -27,6 +27,7 @@ set(LMMS_TESTS
 	src/core/EstimateKeyTest.cpp
 	src/core/EstimatePitchTrackTest.cpp
 	src/core/EstimateTempoTest.cpp
+	src/core/GenerateMusicWindowTest.cpp
 	src/core/Loudness1770Test.cpp
 	src/core/MathTest.cpp
 	src/core/MidiFileReaderTest.cpp

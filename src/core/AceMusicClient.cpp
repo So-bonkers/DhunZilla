@@ -408,6 +408,10 @@ void AceMusicClient::handleReply(int generation, Step step, QNetworkReply* reply
 		{
 			body["keyscale"] = m_request.keyscale;
 		}
+		if (m_request.timesignature > 0)
+		{
+			body["timesignature"] = m_request.timesignature;
+		}
 		send(Step::Create, QStringLiteral("/api/sessions"),
 			QJsonDocument(body).toJson(QJsonDocument::Compact), true);
 		break;

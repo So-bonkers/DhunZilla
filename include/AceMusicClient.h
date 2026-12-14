@@ -47,6 +47,7 @@ struct LMMS_EXPORT AceMusicRequest
 	int seed = -1;       // below 0: not sent
 	int bpm = 0;         // 0 (or below): not sent
 	QString keyscale;    // empty: not sent
+	int timesignature = 0; // beats per bar; 0 (or below): not sent
 };
 
 

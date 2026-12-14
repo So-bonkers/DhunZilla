@@ -36,7 +36,6 @@
 #include <QTranslator>
 #include <QApplication>
 #include <QMessageBox>
-#include <QProcess>
 #include <QPushButton>
 #include <QTextStream>
 
@@ -1148,20 +1147,7 @@ int main( int argc, char * * argv )
 			QObject::connect( &service, &AceMusicService::ready, &loop,
 				[&]()
 				{
-					if( service.isOwned() )
-					{
-						// a separate process stops the service we started
-						// once it has been idle; it holds none of our pipes
-						QProcess watcher;
-						watcher.setProgram( QCoreApplication::applicationFilePath() );
-						watcher.setArguments( { QStringLiteral( "ace-watch" ),
-							QString::number( settings.port ),
-							QString::number( service.servicePid() ) } );
-						watcher.setStandardInputFile( QProcess::nullDevice() );
-						watcher.setStandardOutputFile( QProcess::nullDevice() );
-						watcher.setStandardErrorFile( QProcess::nullDevice() );
-						watcher.startDetached();
-					}
+					service.startWatcher( QCoreApplication::applicationFilePath() );
 					client.setBaseUrl( settings.baseUrl() );
 					client.generate( aceRequest, aceOut );
 				} );

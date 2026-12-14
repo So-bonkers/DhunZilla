@@ -639,6 +639,62 @@ private slots:
 		QVERIFY(!service.shutdown());
 	}
 
+	// DZ_ACEMUSIC_PYTHON is read; the program sees ACEMUSIC_PYTHON only when
+	// `python` is set; startWatcher() runs `<program> ace-watch <port> <pid>`
+	// detached for an owned service and does nothing for another one.
+	void testPythonSetting()
+	{
+		EnvGuard guard("DZ_ACEMUSIC_PYTHON");
+		EnvGuard inherited("ACEMUSIC_PYTHON");
+		qunsetenv("DZ_ACEMUSIC_PYTHON");
+		qunsetenv("ACEMUSIC_PYTHON");
+		QCOMPARE(AceMusicSettings::fromEnvironment().python, QString());
+		qputenv("DZ_ACEMUSIC_PYTHON", "/opt/py/bin/python");
+		QCOMPARE(AceMusicSettings::fromEnvironment().python, QString("/opt/py/bin/python"));
+		qputenv("DZ_ACEMUSIC_PYTHON", "");
+		QCOMPARE(AceMusicSettings::fromEnvironment().python, QString());
+
+		for (const QString& python : {QString("/opt/py/bin/python"), QString()})
+		{
+			const quint16 port = closedPort();
+			Workspace ws;
+			ws.writeScript("echo \"[$ACEMUSIC_PYTHON]\" > \"" + ws.dir.path() + "/py\"\n"
+				"echo $$ > \"" + ws.dir.path() + "/pid\"\n"
+				"exec sleep 60\n");
+			writeFile(ws.dir.filePath("watcher"), ("#!/bin/sh\n"
+				"echo \"$@\" > \"" + ws.dir.path() + "/watched\"\n").toUtf8());
+			QFile::setPermissions(ws.dir.filePath("watcher"), QFileDevice::ReadOwner
+				| QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+
+			FakeAceServer server(false);
+			server.answer("GET /api/identity", 200, IdentityOk);
+			server.answer("GET /api/info", 200, infoOf("ready"));
+			server.answer("POST /api/shutdown", 202, "{\"shutting_down\":true}");
+
+			AceMusicSettings settings = ws.settings(port);
+			settings.python = python;
+			AceMusicService service(settings);
+			QVERIFY(!service.startWatcher(ws.dir.filePath("watcher"))); // not owned
+			QSignalSpy ready(&service, &AceMusicService::ready);
+			QVERIFY(service.ensureRunning());
+			QTRY_VERIFY(QFile::exists(ws.dir.filePath("py")) && ws.pid() > 0);
+			QVERIFY(server.listenOn(port));
+			QTRY_COMPARE_WITH_TIMEOUT(ready.count(), 1, 15000);
+			QCOMPARE(readFile(ws.dir.filePath("py")).trimmed(),
+				QStringLiteral("[%1]").arg(python));
+
+			QVERIFY(service.startWatcher(ws.dir.filePath("watcher")));
+			QTRY_VERIFY(QFile::exists(ws.dir.filePath("watched")));
+			QCOMPARE(readFile(ws.dir.filePath("watched")).trimmed(),
+				QStringLiteral("ace-watch %1 %2").arg(port).arg(service.servicePid()));
+
+			QSignalSpy stopped(&service, &AceMusicService::stopped);
+			QVERIFY(service.shutdown());
+			QTRY_COMPARE_WITH_TIMEOUT(stopped.count(), 1, 15000);
+			QVERIFY(!service.startWatcher(ws.dir.filePath("watcher")));
+		}
+	}
+
 	void testStartedServiceThatExitsAndFailsToLoad()
 	{
 		const quint16 port = closedPort();

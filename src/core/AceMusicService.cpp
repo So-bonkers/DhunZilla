@@ -149,6 +149,7 @@ AceMusicSettings AceMusicSettings::fromEnvironment()
 	AceMusicSettings settings;
 	settings.program = fromEnvironmentOrConfig("DZ_ACEMUSIC", "program");
 	settings.models = fromEnvironmentOrConfig("DZ_ACEMUSIC_MODELS", "models");
+	settings.python = fromEnvironmentOrConfig("DZ_ACEMUSIC_PYTHON", "python");
 
 	const QString port = fromEnvironmentOrConfig("DZ_ACEMUSIC_PORT", "port");
 	if (!port.isEmpty())
@@ -226,6 +227,25 @@ bool AceMusicService::isOwned() const
 qint64 AceMusicService::servicePid() const
 {
 	return m_owned ? m_pid : 0;
+}
+
+
+bool AceMusicService::startWatcher(const QString& lmmsProgram) const
+{
+	if (!m_owned)
+	{
+		return false;
+	}
+	// a separate process stops the service we started once it has been idle;
+	// it holds none of our pipes
+	QProcess watcher;
+	watcher.setProgram(lmmsProgram);
+	watcher.setArguments({QStringLiteral("ace-watch"),
+		QString::number(m_settings.port), QString::number(servicePid())});
+	watcher.setStandardInputFile(QProcess::nullDevice());
+	watcher.setStandardOutputFile(QProcess::nullDevice());
+	watcher.setStandardErrorFile(QProcess::nullDevice());
+	return watcher.startDetached();
 }
 
 
@@ -456,6 +476,10 @@ void AceMusicService::startService(int operation)
 	QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
 	environment.insert(QStringLiteral("ACEMUSIC_LOW_VRAM"), QStringLiteral("1"));
 	environment.insert(QStringLiteral("ACEMUSIC_DECODER_HALF"), QStringLiteral("1"));
+	if (!m_settings.python.isEmpty())
+	{
+		environment.insert(QStringLiteral("ACEMUSIC_PYTHON"), m_settings.python);
+	}
 	process.setProcessEnvironment(environment);
 	process.setStandardInputFile(QProcess::nullDevice());
 	process.setStandardOutputFile(logPath(), QIODevice::Append);

@@ -46,6 +46,7 @@
 #include "FileDialog.h"
 #include "Metronome.h"
 #include "MixerView.h"
+#include "GenerateMusicWindow.h"
 #include "GuiApplication.h"
 #include "ImportFilter.h"
 #include "InstrumentTrackView.h"
@@ -340,6 +341,7 @@ void MainWindow::finalize()
 		this, SLOT(toggleMicrotunerWin()));
 	edit_menu->addAction(embed::getIconPixmap("setup_general"), tr("Settings"),
 		this, SLOT(showSettingsDialog()));
+	GenerateMusicWindow::addGenerateMusicAction(edit_menu, this);
 
 	connect(edit_menu, SIGNAL(aboutToShow()), this, SLOT(updateUndoRedoButtons()));
 

@@ -44,6 +44,8 @@ struct LMMS_EXPORT AceMusicSettings
 {
 	QString program;
 	QString models;
+	//! Python environment of the program (ACEMUSIC_PYTHON); empty: none set.
+	QString python;
 	int port = 23765;
 	QString out;
 	int idleSeconds = 600;
@@ -90,6 +92,9 @@ public:
 	//! `pid` is our service from now on: stops it once it has been idle for
 	//! `idleSeconds`, `stopped()` when it is gone.
 	void watch(qint64 pid);
+	//! While owned: starts `lmmsProgram` detached as `ace-watch <port> <pid>`
+	//! (the idle watcher of this service); false when not owned or not started.
+	bool startWatcher(const QString& lmmsProgram) const;
 
 signals:
 	void ready();

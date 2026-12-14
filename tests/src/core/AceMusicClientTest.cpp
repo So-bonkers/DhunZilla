@@ -421,6 +421,39 @@ private slots:
 		QVERIFY(body.value("lyrics").isString());
 	}
 
+	void testTimeSignature()
+	{
+		for (const int beats : {3, 1, 0, -2})
+		{
+			QTemporaryDir dir;
+			FakeAceServer server;
+			scriptStart(server);
+			server.answerJson("GET " + SongPath + "/events", 200,
+				eventsReply(QJsonArray(), "stopped"));
+
+			AceMusicClient client;
+			client.setBaseUrl(server.url());
+			QSignalSpy failed(&client, &AceMusicClient::failed);
+			AceMusicRequest request = songOf("rock");
+			request.timesignature = beats;
+			QVERIFY(client.generate(request, dir.filePath("a.wav")));
+			QTRY_COMPARE(failed.count(), 1);
+
+			const QJsonObject body = server.bodyOf("POST /api/sessions HTTP");
+			if (beats > 0)
+			{
+				QVERIFY(body.value("timesignature").isDouble());
+				QCOMPARE(body.value("timesignature").toInt(), beats);
+				QCOMPARE(body.keys(), QStringList({"abc", "caption", "duration",
+					"lyrics", "streaming", "timesignature"}));
+			}
+			else
+			{
+				QVERIFY(!body.contains("timesignature"));
+			}
+		}
+	}
+
 	void testStatusTexts()
 	{
 		QTemporaryDir dir;
